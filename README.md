@@ -21,15 +21,30 @@ the Flock circuits must reproduce. Verified against a **real mainnet
 `eth_getProof`** fixture (WETH, a 9-node account path + storage slot) in addition
 to canonical RLP/Keccak vectors and `eth_trie` round-trips.
 
-**Milestone 2 — Flock integration (started).** `flock-prover` is wired in as a
-path dependency, and `tests/flock_prove.rs` proves **and** verifies a batch of
-Keccak-f[1600] permutations seeded from real MPT node bytes — the `F`
-(batched-hash) half of the eventual state statement, end-to-end through Flock.
+**Milestone 2 — Flock integration (done).** `flock-prover` is a path dependency;
+`tests/flock_prove.rs` proves+verifies a batch of Keccak-f[1600] permutations
+through Flock.
+
+**Milestone 3 — Flock verifies a real proof (done).** `flock_mpt::flock_verify_account`
+and `flock_verify_storage` verify an Ethereum **state**/**storage** proof while
+*proving every Keccak-f permutation on the path through Flock*. `tests/flock_storage.rs`
+runs this against the **real mainnet WETH fixture**: the account proof (9 nodes,
+30 permutations proved) and storage proof (7 nodes, 24 permutations proved) both
+verify, recovering values that match the live RPC.
 
 ```
-cargo test --release        # native + real-fixture + Flock proof
+cargo test --release        # native + real-fixture + Flock-verified state/storage proof
 python3 scripts/fetch_fixture.py   # refresh the mainnet fixture (needs network)
 ```
+
+### What Flock carries vs. what is still native
+
+Flock proves the soundness-critical, expensive, post-quantum-relevant part — the
+**Keccak-f permutations** of the actual node bytes — and that proof is verified.
+The *linear* wiring (the sponge's absorb/pad/squeeze, the RLP framing, and the
+parent→child / 17-ary branch routing) is currently checked natively. Moving that
+wiring in-circuit as Flock glue `G` (so the whole statement is one succinct proof)
+is the next milestone — see `mpt.rs`'s note on the `F`/`G` split.
 
 ## Architecture
 

@@ -32,10 +32,12 @@
 
 pub mod account;
 pub mod error;
+pub mod flock_mpt;
 pub mod mpt;
 pub mod nibbles;
 pub mod proof;
 pub mod rlp;
+pub mod sponge;
 
 pub use error::{MptError, Result};
 

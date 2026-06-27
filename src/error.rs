@@ -30,6 +30,10 @@ pub enum MptError {
 
     #[error("hex decode error: {0}")]
     Hex(String),
+
+    /// The Flock proof attesting the path's Keccak-f permutations did not verify.
+    #[error("flock proof verification failed: {0}")]
+    FlockVerify(String),
 }
 
 pub type Result<T> = core::result::Result<T, MptError>;
