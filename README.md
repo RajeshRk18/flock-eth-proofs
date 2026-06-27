@@ -15,12 +15,20 @@ binary hash tree, which is an even cleaner fit.
 
 ## Status
 
-**Milestone 1 — native verifier (done, this crate).** A correct, well-tested
-reference implementation of MPT account/storage proof verification. This is the
-*specification* the Flock circuits must reproduce. No Flock dependency yet.
+**Milestone 1 — native verifier (done).** A correct, well-tested reference
+implementation of MPT account/storage proof verification — the *specification*
+the Flock circuits must reproduce. Verified against a **real mainnet
+`eth_getProof`** fixture (WETH, a 9-node account path + storage slot) in addition
+to canonical RLP/Keccak vectors and `eth_trie` round-trips.
+
+**Milestone 2 — Flock integration (started).** `flock-prover` is wired in as a
+path dependency, and `tests/flock_prove.rs` proves **and** verifies a batch of
+Keccak-f[1600] permutations seeded from real MPT node bytes — the `F`
+(batched-hash) half of the eventual state statement, end-to-end through Flock.
 
 ```
-cargo test
+cargo test --release        # native + real-fixture + Flock proof
+python3 scripts/fetch_fixture.py   # refresh the mainnet fixture (needs network)
 ```
 
 ## Architecture

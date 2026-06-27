@@ -1,0 +1,4 @@
+# Match the flock workspace's build flags so flock-core's NEON/AES (PMULL) paths
+# compile and run on Apple silicon. The scalar fallbacks would be used otherwise.
+[build]
+rustflags = ["-C", "target-cpu=native"]
