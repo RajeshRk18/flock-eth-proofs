@@ -119,10 +119,44 @@ pub fn keccak_f(c: &mut Circuit, input: &[Lin]) -> Vec<Lin> {
     a
 }
 
+/// In-circuit `keccak256` of a single-block message (≤ 135 bytes, which covers
+/// MPT leaf / small nodes). `msg_bits[i*8 + j]` is bit `j` (LSB-first) of message
+/// byte `i`. Returns the 256 digest wires; digest byte `i` bit `j` is at output
+/// index `(i/8)*64 + 8*(i%8) + j`.
+pub fn keccak256_one_block(c: &mut Circuit, msg_bits: &[Lin], n_bytes: usize) -> Vec<Lin> {
+    assert!(n_bytes <= 135, "single-block keccak256 needs <= 135 message bytes");
+    assert_eq!(msg_bits.len(), n_bytes * 8);
+
+    // Absorb the message into the rate (lanes 0..16); capacity stays 0.
+    let mut state = vec![Circuit::zero(); 1600];
+    for i in 0..n_bytes {
+        let lane = i / 8;
+        for j in 0..8 {
+            let z = 8 * (i % 8) + j;
+            state[lane * 64 + z] = msg_bits[i * 8 + j].clone();
+        }
+    }
+    // pad10*1 (keccak): byte n_bytes |= 0x01, byte 135 |= 0x80.
+    {
+        let i = n_bytes;
+        state[(i / 8) * 64 + 8 * (i % 8)] = Circuit::one(); // 0x01, bit 0
+    }
+    {
+        let i = 135;
+        let z = 8 * (i % 8) + 7; // 0x80, bit 7
+        let cur = state[(i / 8) * 64 + z].clone();
+        state[(i / 8) * 64 + z] = c.xor(&cur, &Circuit::one());
+    }
+
+    let out = keccak_f(c, &state);
+    out[0..256].to_vec()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::circuit::Circuit;
+    use crate::keccak256;
     use flock_prover::challenger::FsChallenger;
     use flock_prover::pcs::{self, PcsParams};
     use flock_prover::prover::prove;
@@ -177,5 +211,35 @@ mod tests {
         let mut chv = FsChallenger::new(b"flock-eth-proofs/keccak-f");
         let lc = low.r1cs.sparse_lincheck_circuit();
         verify(&low.r1cs, &commitment, &proof, &lc, &mut chv).expect("keccak-f proof verifies");
+    }
+
+    #[test]
+    fn keccak256_one_block_matches_reference() {
+        let msg: Vec<u8> = (0..70u8).collect(); // 70-byte single-block message
+        let mut c = Circuit::new();
+        let bits: Vec<Lin> = (0..msg.len() * 8).map(|_| c.input()).collect();
+        let out = keccak256_one_block(&mut c, &bits, msg.len());
+
+        let low = c.build();
+        let mut in_bits = vec![false; msg.len() * 8];
+        for (i, &byte) in msg.iter().enumerate() {
+            for j in 0..8 {
+                in_bits[i * 8 + j] = (byte >> j) & 1 == 1;
+            }
+        }
+        let val = c.eval(&in_bits, low.k);
+        let expected = keccak256(&msg);
+        for i in 0..32 {
+            for j in 0..8 {
+                let oi = (i / 8) * 64 + 8 * (i % 8) + j;
+                assert_eq!(
+                    Circuit::read(&out[oi], &val),
+                    (expected[i] >> j) & 1 == 1,
+                    "digest byte {i} bit {j}"
+                );
+            }
+        }
+        let z = c.witness(&in_bits, &low);
+        assert!(low.r1cs.satisfies(&z), "keccak256 sponge R1CS satisfied");
     }
 }
