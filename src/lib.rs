@@ -31,6 +31,7 @@
 //! * [`proof`]    — `eth_getProof` JSON model for loading real RPC responses.
 
 pub mod account;
+pub mod circuit;
 pub mod error;
 pub mod flock_mpt;
 pub mod mpt;
