@@ -34,6 +34,7 @@ pub mod account;
 pub mod circuit;
 pub mod error;
 pub mod flock_mpt;
+pub mod keccak_circuit;
 pub mod mpt;
 pub mod nibbles;
 pub mod proof;
