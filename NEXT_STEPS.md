@@ -16,6 +16,14 @@ avoids this; it's a property of the constraint shape.
 
 ## Step 3 — multi-block sponge + 2-node linking (tractable, in the builder)
 
+> **FIRST: fix `keccak256_full`.** It is committed but its test
+> (`keccak256_multiblock_matches_reference`) is `#[ignore]`d because it currently
+> FAILS. `keccak256_one_block` passes, so diff the two: the bug is almost
+> certainly in the multi-block absorb/pad indexing (or the assert is on the
+> 532-byte case hitting a builder issue at k_log=18). Re-run with
+> `cargo test --release --lib keccak256_multiblock -- --ignored --nocapture` and
+> read the first failing `len/byte/bit` before changing anything.
+
 * **Multi-block keccak256**: generalize `keccak256_one_block` — split padded msg
   into 136-byte blocks; for block 0 absorb into a zero state; for block k≥1 XOR the
   block into the *rate lanes (0..16)* of the previous `keccak_f` output (capacity
