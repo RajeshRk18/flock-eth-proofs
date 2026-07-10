@@ -1,4 +1,23 @@
-# Completing the no-compromise in-circuit storage proof
+# DONE — no-compromise in-circuit storage proof
+
+**Achieved.** `flock_storage::prove_storage` / `verify_storage` prove and verify a
+real 2-node Ethereum storage proof fully in-circuit through Flock, from public
+`(storage_root, slot, value)`, with no native trust for any soundness-critical
+step. Wrong `storage_root` is rejected. Test: `flock_storage::tests::
+proves_and_verifies_2node_storage` (0.04s). See DESIGN.md for the architecture.
+
+Steps completed: 0 (circuit builder), 1 (keccak-f), 2 (keccak256 sponge),
+3a (multi-block via per-round `commit`), 3b (`storage_circuit`:
+`keccak256(root)==storage_root` in-circuit), 4 (`flock_bind`: `PackedDirectClaim`
+two-proof composition binding the digest words to public `storage_root`).
+
+Follow-ups (not required for the goal): deeper paths (>2 nodes, extension nodes),
+in-circuit RLP parsing to remove the public-occupancy privacy note, Ligerito
+backend for succinct proofs, and account (state) proofs by the same template.
+
+---
+
+## Original plan (for reference)
 
 Status: hashing engine done in-circuit (steps 0–2, committed & validated):
 `circuit.rs` (only-ANDs builder), `keccak_circuit.rs` (`keccak_f`, `keccak256_one_block`).

@@ -33,6 +33,8 @@
 pub mod account;
 pub mod circuit;
 pub mod error;
+pub mod flock_bind;
+pub mod flock_storage;
 pub mod flock_mpt;
 pub mod keccak_circuit;
 pub mod mpt;
