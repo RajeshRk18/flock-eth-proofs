@@ -92,6 +92,21 @@ impl Circuit {
         BTreeSet::from([o])
     }
 
+    /// Commit a linear value to a fresh single-column wire: `w = a·1 = a`.
+    ///
+    /// This "linearizes" a large XOR set back to a single committed column. In
+    /// the only-ANDs encoding, XOR values are carried symbolically and grow
+    /// across rounds; committing at layer/round boundaries bounds that growth
+    /// (each `keccak_f` call over freshly-committed inputs stays as cheap as the
+    /// single-block case, instead of compounding across chained calls).
+    pub fn commit(&mut self, a: &Lin) -> Lin {
+        // A single already-committed column needs no gate.
+        if a.len() <= 1 {
+            return a.clone();
+        }
+        self.and(a, &Self::one())
+    }
+
     /// Total committed wires (const + inputs + gate outputs).
     pub fn width(&self) -> usize {
         1 + self.n_inputs + self.gates.len()

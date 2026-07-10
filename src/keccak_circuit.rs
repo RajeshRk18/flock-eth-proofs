@@ -115,6 +115,15 @@ pub fn keccak_f(c: &mut Circuit, input: &[Lin]) -> Vec<Lin> {
                 a[idx(0, 0, z)] = c.not(&w);
             }
         }
+
+        // Commit the round output so each wire is a single committed column.
+        // Without this the symbolic XOR sets (θ/χ carried by `Lin`) grow every
+        // round and compound across chained keccak_f calls, blowing up the
+        // matrix row sizes and prover cost. Committing bounds every round to the
+        // cost of one linear layer over freshly-committed inputs.
+        for wire in a.iter_mut() {
+            *wire = c.commit(wire);
+        }
     }
     a
 }
@@ -276,7 +285,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "WIP: multi-block sponge fails validation (known bug); single-block is validated. Debug in fresh session — see NEXT_STEPS.md"]
     fn keccak256_multiblock_matches_reference() {
         // 136 = exact block (forces a full pad block); 532 = a real branch node.
         for len in [136usize, 200, 532] {

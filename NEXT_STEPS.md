@@ -16,13 +16,12 @@ avoids this; it's a property of the constraint shape.
 
 ## Step 3 — multi-block sponge + 2-node linking (tractable, in the builder)
 
-> **FIRST: fix `keccak256_full`.** It is committed but its test
-> (`keccak256_multiblock_matches_reference`) is `#[ignore]`d because it currently
-> FAILS. `keccak256_one_block` passes, so diff the two: the bug is almost
-> certainly in the multi-block absorb/pad indexing (or the assert is on the
-> 532-byte case hitting a builder issue at k_log=18). Re-run with
-> `cargo test --release --lib keccak256_multiblock -- --ignored --nocapture` and
-> read the first failing `len/byte/bit` before changing anything.
+> **Step 3a DONE.** `keccak256_full` was never a logic bug — it was a resource
+> blowup: the only-ANDs encoding carried XOR values symbolically, so `Lin` sets
+> grew each round and compounded across chained `keccak_f` calls. Fixed by
+> `Circuit::commit` (AND-with-1 to linearize) applied to the state after every
+> keccak round, keeping rows sparse. keccak_f prove dropped 54s → 0.13s;
+> multi-block validates 136/200/532-byte inputs vs the reference in 0.54s.
 
 * **Multi-block keccak256**: generalize `keccak256_one_block` — split padded msg
   into 136-byte blocks; for block 0 absorb into a zero state; for block k≥1 XOR the
