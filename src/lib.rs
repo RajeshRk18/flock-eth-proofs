@@ -40,6 +40,7 @@ pub mod nibbles;
 pub mod proof;
 pub mod rlp;
 pub mod sponge;
+pub mod storage_circuit;
 
 pub use error::{MptError, Result};
 
