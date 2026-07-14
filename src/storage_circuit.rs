@@ -14,130 +14,176 @@
 //! the real trie genuinely maps `slot -> value` under `storage_root`.
 
 use crate::circuit::{Circuit, Lin};
+use crate::keccak256;
 use crate::keccak_circuit::keccak256_full;
-use crate::nibbles::bytes_to_nibbles;
+use crate::rlp::{self, Rlp};
 
-/// A built storage-statement circuit.
+/// A built storage-statement circuit for a path of `N` hashed nodes
+/// (root -> ... -> parent-of-leaf).
 pub struct StorageCircuit {
     pub circuit: Circuit,
-    /// The 256 in-circuit digest wires (`keccak256(root_node)`), byte-major
-    /// (index `8*byte + bit`), copied to a 128-aligned contiguous region so they
-    /// occupy exactly 2 packed witness words for direct binding.
+    /// The 256 root-digest wires, byte-major, copied to a 256-aligned region so
+    /// they occupy exactly 2 packed witness words for the folded binding.
     pub digest: Vec<Lin>,
-    /// Packed-word index of the first digest word (the second is `+1`). The two
-    /// words hold digest bytes `0..16` and `16..32` respectively.
+    /// Packed-word index of the first digest word (the second is `+1`).
     pub digest_word0: usize,
-    /// Root node length in bytes (message length for the sponge).
-    pub root_len: usize,
-    /// (byte, bit) positions of the free sibling-hash input wires, in the order
-    /// they were allocated — used to fill the witness with the real siblings.
-    pub input_positions: Vec<(usize, usize)>,
+    /// Number of hashed nodes.
+    pub n_nodes: usize,
+    /// `(node_index, byte, bit)` positions of the free sibling-hash input wires,
+    /// in allocation order — used to fill the witness from the real nodes.
+    pub input_positions: Vec<(usize, usize, usize)>,
 }
 
-/// Byte ranges (start, end) of each present 32-byte child hash in a branch node,
-/// paired with the child index, by walking the RLP framing.
-fn branch_child_hash_ranges(root_node: &[u8]) -> Vec<(usize, (usize, usize))> {
-    // header: 0xf7< short list ; 0xf8/0xf9 long list with 1/2 length bytes.
-    let mut off = match root_node[0] {
-        0xc0..=0xf7 => 1,
-        0xf8 => 2,
-        0xf9 => 3,
-        _ => panic!("root is not a branch list"),
+/// Byte ranges `(start, end)` of every 32-byte string item in a node's top-level
+/// RLP list — i.e. all child-hash slots (branch children or an extension child),
+/// regardless of node type. Offsets are relative to `node`.
+fn hash_regions(node: &[u8]) -> Vec<(usize, usize)> {
+    let base = node.as_ptr() as usize;
+    let items = match rlp::decode(node).expect("node is valid RLP") {
+        Rlp::List(items) => items,
+        Rlp::Bytes(_) => panic!("node is not a list"),
     };
-    let mut ranges = Vec::new();
-    for child in 0..17 {
-        let tag = root_node[off];
-        match tag {
-            0x80 => off += 1,                     // empty
-            0xa0 => {
-                ranges.push((child, (off + 1, off + 33)));
-                off += 33; // 32-byte hash
+    items
+        .iter()
+        .filter_map(|it| match it {
+            Rlp::Bytes(b) if b.len() == 32 => {
+                let start = b.as_ptr() as usize - base;
+                Some((start, start + 32))
             }
-            0x00..=0x7f => off += 1,              // single byte (value slot)
-            0x81..=0x9f => off += 1 + (tag - 0x80) as usize, // short string (inline/value)
-            _ => panic!("unexpected branch child tag 0x{tag:02x} at child {child}"),
-        }
-    }
-    ranges
+            _ => None,
+        })
+        .collect()
 }
 
-/// Build the 2-node storage circuit. `root_node` is the real branch node bytes;
-/// `slot` selects the child (`keccak(slot)[0]`); `leaf_hash` is pinned there.
-pub fn build_2node(root_node: &[u8], key: &[u8; 32], leaf_hash: &[u8; 32]) -> StorageCircuit {
-    let child_idx = (bytes_to_nibbles(key))[0] as usize;
-    let ranges = branch_child_hash_ranges(root_node);
-    let our = ranges
-        .iter()
-        .find(|(c, _)| *c == child_idx)
-        .unwrap_or_else(|| panic!("child {child_idx} is not a hash in this branch"))
-        .1;
-    // Free (sibling) hash byte ranges = present hashes that are not ours.
-    let sibling: Vec<(usize, usize)> = ranges
-        .iter()
-        .filter(|(c, _)| *c != child_idx)
-        .map(|(_, r)| *r)
-        .collect();
-    let is_sibling_byte = |i: usize| sibling.iter().any(|&(s, e)| i >= s && i < e);
-    let is_leaf_hash_byte = |i: usize| i >= our.0 && i < our.1;
+fn find_subslice(hay: &[u8], needle: &[u8]) -> Option<usize> {
+    hay.windows(needle.len()).position(|w| w == needle)
+}
 
-    let mut c = Circuit::new();
-    let mut msg_bits: Vec<Lin> = Vec::with_capacity(root_node.len() * 8);
-    let mut input_positions = Vec::new();
-    for (byte_i, &b) in root_node.iter().enumerate() {
-        for j in 0..8 {
-            if is_sibling_byte(byte_i) {
-                // Free witness bit (private sibling hash).
-                input_positions.push((byte_i, j));
-                msg_bits.push(c.input());
-            } else if is_leaf_hash_byte(byte_i) {
-                // Public constant = leaf_hash (verifier-computed), NOT root_node's
-                // own bytes — so the circuit is defined by (framing, leaf_hash).
-                let bit = (leaf_hash[byte_i - our.0] >> j) & 1 == 1;
-                msg_bits.push(if bit { Circuit::one() } else { Circuit::zero() });
+/// True if `hash` is hash-referenced inside `node` (not inlined) — used to pick
+/// cleanly-linked proof paths.
+pub fn hash_regions_contains(node: &[u8], hash: &[u8; 32]) -> bool {
+    find_subslice(node, hash).is_some()
+}
+
+/// Reorder keccak output wires (lane index `(b/8)*64 + 8*(b%8) + bit`) into
+/// byte-major order (index `8*byte + bit`).
+fn byte_major(raw: &[Lin]) -> Vec<Lin> {
+    (0..32)
+        .flat_map(|b| (0..8).map(move |j| (b, j)))
+        .map(|(b, j)| raw[(b / 8) * 64 + 8 * (b % 8) + j].clone())
+        .collect()
+}
+
+/// Build the storage circuit for a path of hashed nodes `[root, …, parent-of-leaf]`.
+///
+/// Links are by construction: each node's child-slot (where the next node's hash
+/// sits) is wired directly to that child's in-circuit digest — so the R1CS itself
+/// forces `child_slot == keccak256(child_node)` down the whole chain. The deepest
+/// node's child-slot is pinned to the public `leaf_hash`; sibling hashes are free
+/// witness; framing bytes are public constants. Only the root digest is exposed
+/// for the public `storage_root` binding.
+/// The on-path child-slot byte offset for each hashed node — public structural
+/// data (computed from the real nodes). Must be passed to `build_path` so the
+/// verifier (whose sibling bytes are zeroed) uses the same offsets rather than
+/// recomputing child hashes from altered node bytes.
+pub fn child_offsets(hash_nodes: &[&[u8]], leaf_hash: &[u8; 32]) -> Vec<usize> {
+    let n = hash_nodes.len();
+    (0..n)
+        .map(|i| {
+            let ch = if i + 1 == n {
+                *leaf_hash
             } else {
-                // Public framing constant.
-                let bit = (b >> j) & 1 == 1;
-                msg_bits.push(if bit { Circuit::one() } else { Circuit::zero() });
+                keccak256(hash_nodes[i + 1])
+            };
+            find_subslice(hash_nodes[i], &ch)
+                .unwrap_or_else(|| panic!("child hash not found in node {i}"))
+        })
+        .collect()
+}
+
+pub fn build_path(
+    hash_nodes: &[&[u8]],
+    leaf_hash: &[u8; 32],
+    child_offs: &[usize],
+) -> StorageCircuit {
+    let n = hash_nodes.len();
+    assert!(n >= 1);
+    assert_eq!(child_offs.len(), n);
+    let mut c = Circuit::new();
+    let mut digests: Vec<Vec<Lin>> = vec![Vec::new(); n]; // byte-major, filled deepest-first
+    let mut input_positions: Vec<(usize, usize, usize)> = Vec::new();
+
+    for i in (0..n).rev() {
+        let node = hash_nodes[i];
+        let child_off = child_offs[i];
+        let regions = hash_regions(node);
+        let is_child = |b: usize| b >= child_off && b < child_off + 32;
+        let is_sibling = |b: usize| {
+            regions
+                .iter()
+                .any(|&(s, e)| b >= s && b < e && s != child_off)
+        };
+
+        let mut msg: Vec<Lin> = Vec::with_capacity(node.len() * 8);
+        for (byte_i, &bb) in node.iter().enumerate() {
+            for j in 0..8 {
+                if is_child(byte_i) {
+                    let b = byte_i - child_off;
+                    if i + 1 == n {
+                        let bit = (leaf_hash[b] >> j) & 1 == 1;
+                        msg.push(if bit { Circuit::one() } else { Circuit::zero() });
+                    } else {
+                        // Wire the child's digest output directly into this slot.
+                        msg.push(digests[i + 1][8 * b + j].clone());
+                    }
+                } else if is_sibling(byte_i) {
+                    input_positions.push((i, byte_i, j));
+                    msg.push(c.input());
+                } else {
+                    let bit = (bb >> j) & 1 == 1;
+                    msg.push(if bit { Circuit::one() } else { Circuit::zero() });
+                }
             }
         }
+        let raw = keccak256_full(&mut c, &msg, node.len());
+        digests[i] = byte_major(&raw);
     }
-    let raw = keccak256_full(&mut c, &msg_bits, root_node.len());
 
-    // Reorder digest bits byte-major (linear index = 8*byte + bit) and copy them
-    // to a 128-aligned contiguous region so they form 2 packed witness words.
-    let ordered: Vec<Lin> = (0..32)
-        .flat_map(|byte| (0..8).map(move |bit| (byte, bit)))
-        .map(|(byte, bit)| raw[(byte / 8) * 64 + 8 * (byte % 8) + bit].clone())
-        .collect();
-    // Pad width up to a 256-boundary so the two digest words start at an EVEN
-    // packed-word index — they then differ in exactly bit 0, which the fold
-    // sumcheck (flock_bind) reduces to a single opening point.
+    // Root digest -> 256-aligned 2-word region for the folded binding.
     while c.width() % 256 != 0 {
-        c.and(&Circuit::one(), &Circuit::one()); // fresh wire = 1
+        c.and(&Circuit::one(), &Circuit::one());
     }
     let digest_word0 = c.width() / 128;
-    // Force a fresh contiguous wire per digest bit (`commit` would no-op on the
-    // already-single-column keccak outputs, leaving them scattered).
     let one = Circuit::one();
-    let digest: Vec<Lin> = ordered.iter().map(|l| c.and(l, &one)).collect();
+    let digest: Vec<Lin> = digests[0].iter().map(|l| c.and(l, &one)).collect();
 
     StorageCircuit {
         circuit: c,
         digest,
         digest_word0,
-        root_len: root_node.len(),
+        n_nodes: n,
         input_positions,
     }
 }
 
+/// 2-node convenience wrapper (root branch -> leaf).
+pub fn build_2node(root_node: &[u8], _key: &[u8; 32], leaf_hash: &[u8; 32]) -> StorageCircuit {
+    let hn = [root_node];
+    let offs = child_offsets(&hn, leaf_hash);
+    build_path(&hn, leaf_hash, &offs)
+}
+
 impl StorageCircuit {
-    /// Fill the free sibling inputs from the real root node bytes, in allocation
-    /// order, returning the input-bit vector for `Circuit::witness`.
-    pub fn inputs_from(&self, root_node: &[u8]) -> Vec<bool> {
+    /// Fill the free sibling inputs from the real hashed nodes, in allocation order.
+    pub fn inputs_from_path(&self, hash_nodes: &[&[u8]]) -> Vec<bool> {
         self.input_positions
             .iter()
-            .map(|&(byte, bit)| (root_node[byte] >> bit) & 1 == 1)
+            .map(|&(ni, byte, bit)| (hash_nodes[ni][byte] >> bit) & 1 == 1)
             .collect()
+    }
+    /// 2-node convenience: single root node.
+    pub fn inputs_from(&self, root_node: &[u8]) -> Vec<bool> {
+        self.inputs_from_path(&[root_node])
     }
 }
 
