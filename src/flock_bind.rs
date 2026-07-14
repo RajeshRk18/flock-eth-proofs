@@ -82,6 +82,102 @@ pub fn verify_word_claims<Ch: flock_prover::challenger::Challenger>(
     pcs::verify_opening_batch_mixed(commitment, &[], &[], &[], &refs, proof, ch)
 }
 
+// ---------------------------------------------------------------------------
+// #3 fold + #4 ρ-combined sumcheck: reduce the 2 digest words to ONE claim.
+//
+// The two committed digest words G[0]=ẑ_packed(w0), G[1]=ẑ_packed(w1) must equal
+// the two public storage_root halves rw0, rw1. Two equations `G[i] = rw[i]`,
+// combined with a random ρ (weights [1, ρ]) into one claim `Σ W·G = RHS`, are
+// discharged by a degree-2 sumcheck whose single output evaluation is bound to
+// the committed witness by ONE PackedDirectClaim — so the pair of word-openings
+// we used before collapses to a single opening point.
+// ---------------------------------------------------------------------------
+
+#[derive(serde::Serialize, serde::Deserialize, Clone)]
+pub struct FoldProof {
+    pub rounds: Vec<(F128, F128)>,
+    pub g_at_point: F128,
+}
+
+/// Public weights `W = [1, ρ]` and target `RHS = rw0 + ρ·rw1`.
+fn w_and_rhs(rho: F128, rw0: F128, rw1: F128) -> ([F128; 2], F128) {
+    ([F128::ONE, rho], rw0 + rho * rw1)
+}
+
+/// Prover: fold `[G0, G1]` under weights `w` via a 1-round degree-2 sumcheck.
+pub fn fold_prove<Ch: flock_prover::challenger::Challenger>(
+    w: [F128; 2],
+    g: [F128; 2],
+    ch: &mut Ch,
+) -> (FoldProof, F128) {
+    // Single round (2 cells): q1 = w1·g1, qi = (w1+w0)(g1+g0).
+    let q1 = w[1] * g[1];
+    let qi = (w[1] + w[0]) * (g[1] + g[0]);
+    ch.observe_f128(q1);
+    ch.observe_f128(qi);
+    let r = ch.sample_f128();
+    let g_at = g[0] + r * (g[1] + g[0]);
+    (
+        FoldProof {
+            rounds: vec![(q1, qi)],
+            g_at_point: g_at,
+        },
+        r,
+    )
+}
+
+/// Verifier: recover the sumcheck point `r` and final claim `c_final` from the
+/// public target `rhs`, and check the final identity `c_final = W(r)·g_at_point`.
+pub fn fold_verify<Ch: flock_prover::challenger::Challenger>(
+    proof: &FoldProof,
+    w: [F128; 2],
+    rhs: F128,
+    ch: &mut Ch,
+) -> Result<F128, String> {
+    let (q1, qi) = proof.rounds[0];
+    let q0 = rhs + q1; // char 2: p(0)+p(1)=claim ⇒ p(0)=claim+q1
+    let b = q1 + q0 + qi;
+    ch.observe_f128(q1);
+    ch.observe_f128(qi);
+    let r = ch.sample_f128();
+    let c_final = qi * r * r + b * r + q0;
+    // W(r) = w0 + r(w1 - w0), char 2.
+    let w_at = w[0] + r * (w[1] + w[0]);
+    if c_final != w_at * proof.g_at_point {
+        return Err("fold sumcheck final identity failed".into());
+    }
+    Ok(r)
+}
+
+/// The composite opening point: `word_point(word0)` with coordinate 0 replaced
+/// by the sumcheck challenge `r` (word0 is even, so its bit 0 is 0; word1 =
+/// word0+1 sets bit 0). Then `ẑ_packed(point) = G0 + r(G1−G0) = g_at_point`.
+pub fn fold_claim_point(word0: usize, r: F128, m: usize) -> Vec<F128> {
+    let mut p = word_point(word0, m);
+    p[0] = r;
+    p
+}
+
+/// Build the single `PackedDirectClaim` binding `g_at_point` to the witness.
+pub fn fold_claim(word0: usize, r: F128, g_at_point: F128, m: usize) -> PackedDirectClaim {
+    let point = fold_claim_point(word0, r, m);
+    let eq_ind = DirectEqInd::Sparse(ring_switch::build_eq_sparse(&point));
+    PackedDirectClaim {
+        point,
+        value: g_at_point,
+        eq_ind,
+    }
+}
+
+/// Convenience: (weights, rhs) for the two storage_root halves.
+pub fn root_weights(rho: F128, storage_root: &[u8; 32]) -> ([F128; 2], F128) {
+    w_and_rhs(
+        rho,
+        f128_from_16(&storage_root[0..16]),
+        f128_from_16(&storage_root[16..32]),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

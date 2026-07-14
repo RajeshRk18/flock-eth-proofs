@@ -113,12 +113,19 @@ impl Circuit {
     }
 
     pub fn build(&self) -> Lowered {
+        // Default: minimal m (m >= 14) for the cheap BaseFold unit tests.
+        self.build_min_m(14)
+    }
+
+    /// Lower with a target minimum `m`. The Ligerito backend needs `m >= 22`
+    /// (embedded configs start at m22), so the storage proof calls
+    /// `build_min_m(22)`; the small unit tests keep the default (14).
+    pub fn build_min_m(&self, min_m: usize) -> Lowered {
         let width = self.width();
         let k_log = (width.next_power_of_two().trailing_zeros() as usize).max(6);
         let k = 1usize << k_log;
-        // zerocheck needs m >= K_SKIP(6)+N_INNER(7)=13; use 14 when small, and
-        // keep n_outer >= 8 for larger circuits.
-        let n_log = 14usize.saturating_sub(k_log).max(3);
+        // zerocheck needs m >= K_SKIP(6)+N_INNER(7)=13; keep n_outer >= 8.
+        let n_log = min_m.saturating_sub(k_log).max(3);
         let m = k_log + n_log;
 
         let mut a = vec![vec![]; k];

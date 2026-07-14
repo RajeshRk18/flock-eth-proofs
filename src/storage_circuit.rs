@@ -109,8 +109,10 @@ pub fn build_2node(root_node: &[u8], key: &[u8; 32], leaf_hash: &[u8; 32]) -> St
         .flat_map(|byte| (0..8).map(move |bit| (byte, bit)))
         .map(|(byte, bit)| raw[(byte / 8) * 64 + 8 * (byte % 8) + bit].clone())
         .collect();
-    // Pad the circuit width up to a 128-boundary with dummy committed wires.
-    while c.width() % 128 != 0 {
+    // Pad width up to a 256-boundary so the two digest words start at an EVEN
+    // packed-word index — they then differ in exactly bit 0, which the fold
+    // sumcheck (flock_bind) reduces to a single opening point.
+    while c.width() % 256 != 0 {
         c.and(&Circuit::one(), &Circuit::one()); // fresh wire = 1
     }
     let digest_word0 = c.width() / 128;
