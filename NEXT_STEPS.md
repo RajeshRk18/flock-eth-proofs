@@ -1,19 +1,29 @@
-# DONE — no-compromise in-circuit storage proof
+# DONE — no-compromise in-circuit storage proof (any depth)
 
 **Achieved.** `flock_storage::prove_storage` / `verify_storage` prove and verify a
-real 2-node Ethereum storage proof fully in-circuit through Flock, from public
-`(storage_root, slot, value)`, with no native trust for any soundness-critical
-step. Wrong `storage_root` is rejected. Test: `flock_storage::tests::
-proves_and_verifies_2node_storage` (0.04s). See DESIGN.md for the architecture.
+real Ethereum storage proof of **arbitrary Merkle depth** fully in-circuit through
+Flock, from public `(storage_root, slot, value)`, with no native trust for any
+soundness-critical step. Wrong `storage_root` is rejected. Tests:
+`proves_and_verifies_2node_storage` and `proves_and_verifies_multinode_storage`
+(5 hashed nodes + leaf, ~3.6s). See DESIGN.md for the architecture.
 
 Steps completed: 0 (circuit builder), 1 (keccak-f), 2 (keccak256 sponge),
-3a (multi-block via per-round `commit`), 3b (`storage_circuit`:
-`keccak256(root)==storage_root` in-circuit), 4 (`flock_bind`: `PackedDirectClaim`
-two-proof composition binding the digest words to public `storage_root`).
+3a (multi-block via per-round `commit`), 3b (`storage_circuit::build_path`: an
+N-node chain of hashes where each on-path child slot is wired to the child's own
+in-circuit digest — links by construction — and only the root digest is exposed),
+4 (`flock_bind`: fold + ρ-sumcheck binding the 2 digest words to public
+`storage_root` in a single Ligerito opening).
 
-Follow-ups (not required for the goal): deeper paths (>2 nodes, extension nodes),
-in-circuit RLP parsing to remove the public-occupancy privacy note, Ligerito
-backend for succinct proofs, and account (state) proofs by the same template.
+The N-node generalization needed one fix beyond the 2-node path: `Circuit` numbered
+input wires as `1 + n_inputs` and gate outputs as `1 + n_inputs + gate_idx`, which
+only agree when all inputs precede all gates. Chaining keccak sub-circuits
+interleaves them (node's inputs → node's keccak gates → next node's inputs …), so
+columns collided. Fixed by giving `Circuit` a single monotonic column counter
+shared by inputs and gates, making allocation order irrelevant.
+
+Follow-ups (not required for the goal): in-circuit RLP parsing to remove the
+public-occupancy privacy note and support inlined (<32-byte) children, and account
+(state) proofs by the same template.
 
 ---
 

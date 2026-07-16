@@ -1,17 +1,21 @@
-//! In-circuit Ethereum **storage proof** statement (2-node: branch root -> leaf).
+//! In-circuit Ethereum **storage proof** statement for a path of `N` hashed MPT
+//! nodes (`root -> … -> parent-of-leaf`).
 //!
-//! Public: `(storage_root, slot, value)` and the root branch's *occupancy
-//! template* (which child slots are present — a privacy leak, NOT a soundness
-//! compromise). Private witness: the sibling child hashes.
+//! Public: `(storage_root, slot, value)` and each node's *occupancy template*
+//! (which child slots are present — a privacy leak, NOT a soundness compromise)
+//! plus the on-path child offsets. Private witness: the sibling child hashes.
 //!
 //! The verifier computes `leaf = rlp([compact(keccak(slot)[1..]), rlp(value)])`
 //! and `leaf_hash = keccak256(leaf)` natively — these are public functions of the
-//! public inputs. The circuit then holds the root node as: framing + `leaf_hash`
-//! (at the branch child `keccak(slot)[0]`) as CONSTANTS, sibling hashes as free
-//! inputs, and computes `keccak256(root_node)` in-circuit. Binding that digest to
-//! the public `storage_root` (see [`crate::flock_storage`]) closes the proof:
-//! by collision resistance the sibling witness is forced to the real values, so
-//! the real trie genuinely maps `slot -> value` under `storage_root`.
+//! public inputs. [`build_path`] then hashes each node in-circuit with its
+//! framing bytes as CONSTANTS, its sibling hashes as free inputs, and its on-path
+//! child slot wired directly to the child's own in-circuit digest (the deepest
+//! node uses `leaf_hash` as its child constant). So the R1CS forces
+//! `child_slot == keccak256(child_node)` down the whole chain by construction.
+//! Binding only the ROOT digest to the public `storage_root` (see
+//! [`crate::flock_storage`]) closes the proof: by collision resistance the whole
+//! sibling witness is forced to the real values, so the real trie genuinely maps
+//! `slot -> value` under `storage_root`.
 
 use crate::circuit::{Circuit, Lin};
 use crate::keccak256;
@@ -32,6 +36,9 @@ pub struct StorageCircuit {
     /// `(node_index, byte, bit)` positions of the free sibling-hash input wires,
     /// in allocation order — used to fill the witness from the real nodes.
     pub input_positions: Vec<(usize, usize, usize)>,
+    /// Per-node byte-major digest wires (`node_digests[i][8*byte+bit]`), for
+    /// debugging the chain-of-hashes wiring.
+    pub node_digests: Vec<Vec<Lin>>,
 }
 
 /// Byte ranges `(start, end)` of every 32-byte string item in a node's top-level
@@ -163,6 +170,7 @@ pub fn build_path(
         digest_word0,
         n_nodes: n,
         input_positions,
+        node_digests: digests,
     }
 }
 

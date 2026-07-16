@@ -24,11 +24,24 @@ pub type Lin = BTreeSet<usize>;
 
 pub const CONST_COL: usize = 0;
 
+/// A committed wire's definition (column `1 + its index`; column 0 is const-1).
+enum Wire {
+    /// Free input (identity row `z = z·z`).
+    Input,
+    /// AND gate `z = (⊕a)·(⊕b)`, carrying the a-cols and b-cols.
+    And(Vec<usize>, Vec<usize>),
+}
+
 #[derive(Default)]
 pub struct Circuit {
     n_inputs: usize,
-    /// gate `i`'s (a-cols, b-cols); output is committed column `1 + n_inputs + i`.
-    gates: Vec<(Vec<usize>, Vec<usize>)>,
+    /// Wires in a SINGLE monotonic column order (col = `1 + index`), inputs and
+    /// gate outputs sharing one counter. This is deliberate: numbering inputs by
+    /// `1 + n_inputs` and gates by `1 + n_inputs + gate_idx` (the old scheme)
+    /// only agrees when every input is allocated before every gate. Chained
+    /// sub-circuits interleave the two (input → gate → input …), which collided
+    /// column numbers. One counter makes allocation order irrelevant.
+    wires: Vec<Wire>,
 }
 
 /// The lowered R1CS plus the dimensions chosen for it.
@@ -57,7 +70,8 @@ impl Circuit {
 
     /// Allocate a fresh free input wire.
     pub fn input(&mut self) -> Lin {
-        let c = 1 + self.n_inputs;
+        let c = 1 + self.wires.len();
+        self.wires.push(Wire::Input);
         self.n_inputs += 1;
         BTreeSet::from([c])
     }
@@ -86,9 +100,9 @@ impl Circuit {
 
     /// `a AND b` — allocates a fresh committed output wire.
     pub fn and(&mut self, a: &Lin, b: &Lin) -> Lin {
-        let o = 1 + self.n_inputs + self.gates.len();
-        self.gates
-            .push((a.iter().copied().collect(), b.iter().copied().collect()));
+        let o = 1 + self.wires.len();
+        self.wires
+            .push(Wire::And(a.iter().copied().collect(), b.iter().copied().collect()));
         BTreeSet::from([o])
     }
 
@@ -109,7 +123,7 @@ impl Circuit {
 
     /// Total committed wires (const + inputs + gate outputs).
     pub fn width(&self) -> usize {
-        1 + self.n_inputs + self.gates.len()
+        1 + self.wires.len()
     }
 
     pub fn build(&self) -> Lowered {
@@ -133,15 +147,18 @@ impl Circuit {
         // const wire (col 0): identity row; const_pin forces it to 1.
         a[CONST_COL] = vec![CONST_COL];
         b[CONST_COL] = vec![CONST_COL];
-        for i in 0..self.n_inputs {
-            let c = 1 + i;
-            a[c] = vec![c];
-            b[c] = vec![c];
-        }
-        for (i, (av, bv)) in self.gates.iter().enumerate() {
-            let o = 1 + self.n_inputs + i;
-            a[o] = av.clone();
-            b[o] = bv.clone();
+        for (i, w) in self.wires.iter().enumerate() {
+            let col = 1 + i;
+            match w {
+                Wire::Input => {
+                    a[col] = vec![col];
+                    b[col] = vec![col];
+                }
+                Wire::And(av, bv) => {
+                    a[col] = av.clone();
+                    b[col] = bv.clone();
+                }
+            }
         }
         for (c, (ar, br)) in a.iter_mut().zip(b.iter_mut()).enumerate().skip(width) {
             *ar = vec![c];
@@ -181,11 +198,19 @@ impl Circuit {
         assert_eq!(inputs.len(), self.n_inputs, "input count");
         let mut val = vec![false; k];
         val[CONST_COL] = true;
-        val[1..=self.n_inputs].copy_from_slice(inputs);
         let comb = |set: &[usize], val: &[bool]| set.iter().fold(false, |acc, &c| acc ^ val[c]);
-        for (i, (av, bv)) in self.gates.iter().enumerate() {
-            let o = 1 + self.n_inputs + i;
-            val[o] = comb(av, &val) & comb(bv, &val);
+        let mut in_idx = 0;
+        for (i, w) in self.wires.iter().enumerate() {
+            let col = 1 + i;
+            match w {
+                Wire::Input => {
+                    val[col] = inputs[in_idx];
+                    in_idx += 1;
+                }
+                Wire::And(av, bv) => {
+                    val[col] = comb(av, &val) & comb(bv, &val);
+                }
+            }
         }
         val
     }

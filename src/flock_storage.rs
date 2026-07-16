@@ -307,6 +307,35 @@ mod tests {
         hash_nodes.len()
     }
 
+    /// The chain-of-hashes wiring is correct end to end: every node's in-circuit
+    /// digest equals `keccak256` of the real node (root digest == storage_root).
+    #[test]
+    fn per_node_digest_matches_keccak() {
+        use crate::circuit::Circuit;
+        let (full, _storage_root) = deepest_proof(600);
+        let hash_nodes: Vec<&[u8]> = full[..full.len() - 1].iter().map(|v| v.as_slice()).collect();
+        let leaf_hash = keccak256(full.last().unwrap());
+        assert!(hash_nodes.len() >= 2, "need a multi-node path");
+
+        let offsets = child_offsets(&hash_nodes, &leaf_hash);
+        let sc = build_path(&hash_nodes, &leaf_hash, &offsets);
+        let low = sc.circuit.build_min_m(22);
+        let val = sc.circuit.eval(&sc.inputs_from_path(&hash_nodes), low.k);
+
+        for (i, node) in hash_nodes.iter().enumerate() {
+            let real = keccak256(node);
+            for b in 0..32 {
+                for j in 0..8 {
+                    assert_eq!(
+                        Circuit::read(&sc.node_digests[i][8 * b + j], &val),
+                        (real[b] >> j) & 1 == 1,
+                        "node {i} digest byte {b} bit {j}"
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn proves_and_verifies_2node_storage() {
         let (root_node, leaf_node, storage_root, _key) = two_node_trie();
@@ -315,11 +344,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "WIP: multi-node build_path wiring bug — in-circuit root digest != storage_root \
-                (native check fails); base R1CS is satisfied so the chain-of-hashes wiring \
-                (child digest -> parent child-slot) diverges somewhere. 2-node path passes. \
-                Debug in a fresh session: add per-node digest==keccak(real_node) checks to find \
-                the first diverging node."]
     fn proves_and_verifies_multinode_storage() {
         let (full, storage_root) = deepest_proof(600);
         let hashed = check(&full, storage_root);
