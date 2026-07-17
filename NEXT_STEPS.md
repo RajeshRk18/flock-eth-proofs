@@ -1,29 +1,48 @@
-# DONE — no-compromise in-circuit storage proof (any depth)
+# DONE — no-compromise in-circuit MPT inclusion proof (storage + account)
 
-**Achieved.** `flock_storage::prove_storage` / `verify_storage` prove and verify a
-real Ethereum storage proof of **arbitrary Merkle depth** fully in-circuit through
-Flock, from public `(storage_root, slot, value)`, with no native trust for any
-soundness-critical step. Wrong `storage_root` is rejected. Tests:
-`proves_and_verifies_2node_storage` and `proves_and_verifies_multinode_storage`
-(5 hashed nodes + leaf, ~3.6s). See DESIGN.md for the architecture.
+**Achieved.** `flock_storage::prove_inclusion` / `verify_inclusion` (and the
+`prove_storage`/`verify_storage`, `prove_account`/`verify_account` wrappers) prove
+and verify a real Ethereum **storage or account (state) proof of arbitrary Merkle
+depth** fully in-circuit through Flock, from a public statement
+(`storage_root, slot, value` or `state_root, address, account`), with **no
+under-constraint and no stubs**:
 
-Steps completed: 0 (circuit builder), 1 (keccak-f), 2 (keccak256 sponge),
-3a (multi-block via per-round `commit`), 3b (`storage_circuit::build_path`: an
-N-node chain of hashes where each on-path child slot is wired to the child's own
-in-circuit digest — links by construction — and only the root digest is exposed),
-4 (`flock_bind`: fold + ρ-sumcheck binding the 2 digest words to public
-`storage_root` in a single Ligerito opening).
+* **Value bound** — the leaf is reconstructed natively from `(key, depth, value)`
+  and its digest (or its inline bytes) is pinned in-circuit; nothing is an opaque
+  input (`storage_circuit::native_leaf`).
+* **Key path bound** — every on-path child offset is derived from the *key nibble*
+  (branch) and every extension's partial path is checked against the key
+  (`storage_circuit::plan_hashed`); the verifier re-derives all of this from the
+  public templates, trusting no prover-supplied offset.
+* **Root bound** — only the root digest is folded to the public root
+  (`flock_bind`, one Ligerito opening).
 
-The N-node generalization needed one fix beyond the 2-node path: `Circuit` numbered
-input wires as `1 + n_inputs` and gate outputs as `1 + n_inputs + gate_idx`, which
-only agree when all inputs precede all gates. Chaining keccak sub-circuits
-interleaves them (node's inputs → node's keccak gates → next node's inputs …), so
-columns collided. Fixed by giving `Circuit` a single monotonic column counter
-shared by inputs and gates, making allocation order irrelevant.
+Soundness rests on collision resistance: the root binding forces every hashed node
+to equal the *real* trie node, so the native nibble/leaf checks run against the
+real trie. Handles branch, extension, hashed leaf, **inlined (<32-byte) leaf**, and
+arbitrary depth. Verified end-to-end on the real mainnet WETH fixture (storage slot
++ account) and synthetic extension / inlined-leaf paths; wrong root / value / slot /
+account are all rejected (`tests/flock_inclusion.rs`).
 
-Follow-ups (not required for the goal): in-circuit RLP parsing to remove the
-public-occupancy privacy note and support inlined (<32-byte) children, and account
-(state) proofs by the same template.
+## Honest limitations (NOT soundness compromises)
+
+* **Inclusion only.** Proving a slot is *absent* (exclusion) is out of scope; the
+  native `mpt::verify_proof` still handles exclusion.
+* **Public trie structure (not zero-knowledge).** The node framing/occupancy
+  templates are public. Ethereum proofs are public data and the templates are
+  authenticated by the hash chain, so this is a *privacy*, not a *soundness*,
+  property. Hiding structure would need in-circuit RLP parsing with data-dependent
+  offset MUXing — a much larger, separate effort.
+* **Unsupported shapes are rejected, never mis-accepted.** An inlined *non-terminal*
+  child or a branch-terminated 64-nibble key returns a clear `MptError` (both are
+  essentially impossible for real keccak-keyed tries).
+
+Foundational steps: 0 (only-ANDs circuit builder), 1 (keccak-f[1600]),
+2 (keccak256 sponge), 3 (multi-block via per-round `commit`), 4 (`flock_bind`:
+fold + ρ-sumcheck single-opening public binding). The N-node chain needed one
+`Circuit` fix — a single monotonic column counter shared by inputs and gates, so
+interleaved input/gate allocation across chained keccak sub-circuits can't collide
+column numbers.
 
 ---
 

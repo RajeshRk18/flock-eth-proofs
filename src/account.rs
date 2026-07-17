@@ -20,6 +20,25 @@ pub struct Account {
     pub code_hash: [u8; 32],
 }
 
+/// RLP-encode an account into the exact bytes stored at its state-trie leaf —
+/// `rlp([nonce, balance, storageRoot, codeHash])` — the inverse of
+/// [`decode_account`]. Integer fields use minimal big-endian encoding.
+pub fn encode_account(a: &Account) -> Vec<u8> {
+    rlp::encode_list(&[
+        rlp::encode_bytes(minimal(&a.nonce.to_be_bytes())),
+        rlp::encode_bytes(minimal(&a.balance.to_be_bytes())),
+        rlp::encode_bytes(&a.storage_root),
+        rlp::encode_bytes(&a.code_hash),
+    ])
+}
+
+/// Strip leading zero bytes (the canonical minimal big-endian encoding of an
+/// integer; an all-zero input becomes the empty string).
+pub fn minimal(be: &[u8]) -> &[u8] {
+    let start = be.iter().position(|&b| b != 0).unwrap_or(be.len());
+    &be[start..]
+}
+
 /// Decode the RLP value stored at an account leaf.
 pub fn decode_account(blob: &[u8]) -> Result<Account> {
     let list = rlp::decode(blob)?.into_list()?;
@@ -144,5 +163,17 @@ mod tests {
         assert_eq!(acct.balance, 256);
         assert_eq!(acct.storage_root, sroot);
         assert_eq!(acct.code_hash, chash);
+    }
+
+    #[test]
+    fn encode_account_roundtrips() {
+        for acct in [
+            Account { nonce: 0, balance: 0, storage_root: [0x11; 32], code_hash: [0x22; 32] },
+            Account { nonce: 1, balance: 256, storage_root: [0xaa; 32], code_hash: [0xbb; 32] },
+            Account { nonce: u64::MAX, balance: u128::MAX, storage_root: [0; 32], code_hash: [0xff; 32] },
+        ] {
+            let blob = encode_account(&acct);
+            assert_eq!(decode_account(&blob).unwrap(), acct);
+        }
     }
 }

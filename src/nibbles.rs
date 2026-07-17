@@ -23,6 +23,30 @@ pub fn bytes_to_nibbles(bytes: &[u8]) -> Vec<u8> {
     n
 }
 
+/// Encode a nibble path back into hex-prefix (compact) form — the exact inverse
+/// of [`decode_compact`]. Used to reconstruct a leaf/extension node natively from
+/// the (public) key so the reconstruction can be bound in-circuit.
+pub fn encode_compact(nibbles: &[u8], is_leaf: bool) -> Vec<u8> {
+    let odd = nibbles.len() % 2 == 1;
+    // High nibble of byte 0: bit1 = leaf flag, bit0 = odd flag.
+    let mut first: u8 = if is_leaf { 0x20 } else { 0x00 };
+    let mut out = Vec::with_capacity(nibbles.len() / 2 + 1);
+    let start = if odd {
+        first |= 0x10 | (nibbles[0] & 0x0f);
+        out.push(first);
+        1
+    } else {
+        out.push(first);
+        0
+    };
+    let mut i = start;
+    while i < nibbles.len() {
+        out.push((nibbles[i] << 4) | (nibbles[i + 1] & 0x0f));
+        i += 2;
+    }
+    out
+}
+
 /// Decode a hex-prefix (compact) encoded path into `(path_nibbles, is_leaf)`.
 pub fn decode_compact(compact: &[u8]) -> (Vec<u8>, bool) {
     let Some(&first) = compact.first() else {
@@ -82,5 +106,21 @@ mod tests {
         let (n, leaf) = decode_compact(&[0x3f, 0x1c, 0xb8]);
         assert_eq!(n, vec![15, 1, 12, 11, 8]);
         assert!(leaf);
+    }
+
+    #[test]
+    fn compact_roundtrips() {
+        for (bytes, is_leaf) in [
+            (vec![0x00u8, 0x12, 0x34], false),
+            (vec![0x11, 0x23, 0x45], false),
+            (vec![0x20, 0x0f, 0x1c], true),
+            (vec![0x3f, 0x1c, 0xb8], true),
+            (vec![0x20], true),         // empty leaf suffix
+            (vec![0x00], false),        // empty extension path
+        ] {
+            let (nibs, leaf) = decode_compact(&bytes);
+            assert_eq!(encode_compact(&nibs, leaf), bytes, "roundtrip {bytes:?}");
+            assert_eq!(leaf, is_leaf);
+        }
     }
 }

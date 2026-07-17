@@ -15,20 +15,27 @@
 //!
 //! ## Roadmap (this crate)
 //!
-//! * **M1 (here):** a correct, well-tested *native* verifier for account and
-//!   storage proofs. This is the spec.
-//! * **M2:** express one MPT node check (`keccak256(rlp(node))`) as the Flock
-//!   `F` circuit, and the parent→child link as `G`; prove a single path.
-//! * **M3:** batch many node checks / many proofs; benchmark vs the paper.
+//! * **M1 ✅:** a correct, well-tested *native* verifier for account and storage
+//!   proofs ([`mpt`], [`account`]) — the spec.
+//! * **M2 ✅:** the full MPT-inclusion statement in-circuit — `keccak256(rlp(node))`
+//!   as the Flock `F` circuit ([`keccak_circuit`]), the parent→child links,
+//!   nibble routing, and leaf reconstruction as sound glue ([`storage_circuit`]),
+//!   bound to the public root in a single Ligerito opening ([`flock_bind`],
+//!   [`flock_storage`]). Storage **and** account proofs; inclusion only.
+//! * **M3:** batch many proofs; benchmark vs the paper. ([`flock_mpt`] is an
+//!   earlier variant that verifies the MPT natively and proves only the path's
+//!   Keccak-f permutations through Flock.)
 //!
 //! ## Layout
 //!
-//! * [`rlp`]      — minimal, hand-rolled RLP decoder (the byte-level rules we
-//!                  must eventually reproduce in-circuit).
-//! * [`nibbles`]  — hex-prefix (compact) path encoding.
+//! * [`rlp`]      — minimal hand-rolled RLP decoder + encoder.
+//! * [`nibbles`]  — hex-prefix (compact) path encode/decode.
 //! * [`mpt`]      — the generic hexary MPT proof walk (inclusion + exclusion).
-//! * [`account`]  — Ethereum account / storage decoding on top of [`mpt`].
+//! * [`account`]  — Ethereum account / storage decoding + encoding.
 //! * [`proof`]    — `eth_getProof` JSON model for loading real RPC responses.
+//! * [`circuit`] / [`keccak_circuit`] — the only-ANDs boolean builder + Keccak.
+//! * [`storage_circuit`] — the in-circuit MPT-inclusion statement (sound glue).
+//! * [`flock_bind`] / [`flock_storage`] — public binding + end-to-end prove/verify.
 
 pub mod account;
 pub mod circuit;

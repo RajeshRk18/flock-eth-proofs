@@ -49,6 +49,101 @@ impl<'a> Rlp<'a> {
     }
 }
 
+/// RLP-encode a byte string. Mirrors the framing rules the decoder enforces, so
+/// `decode(&encode_bytes(b)) == Rlp::Bytes(b)`.
+pub fn encode_bytes(b: &[u8]) -> Vec<u8> {
+    if b.len() == 1 && b[0] < 0x80 {
+        return vec![b[0]];
+    }
+    let mut out = encode_len(b.len(), 0x80);
+    out.extend_from_slice(b);
+    out
+}
+
+/// RLP-encode a list whose `items` are already-encoded RLP items (concatenated
+/// as the list payload). `decode(&encode_list(items)) == Rlp::List(...)`.
+pub fn encode_list(items: &[Vec<u8>]) -> Vec<u8> {
+    let payload_len: usize = items.iter().map(|i| i.len()).sum();
+    let mut out = encode_len(payload_len, 0xc0);
+    for it in items {
+        out.extend_from_slice(it);
+    }
+    out
+}
+
+/// The length prefix for a string (`offset = 0x80`) or list (`offset = 0xc0`):
+/// short form `offset+len` for `len <= 55`, else `offset+55+len_of_len` followed
+/// by the big-endian minimal length. Matches [`read_len`]'s canonical rules.
+fn encode_len(len: usize, offset: u8) -> Vec<u8> {
+    if len <= 55 {
+        return vec![offset + len as u8];
+    }
+    let be = len.to_be_bytes();
+    let first = be.iter().position(|&x| x != 0).unwrap();
+    let be = &be[first..];
+    let mut out = vec![offset + 55 + be.len() as u8];
+    out.extend_from_slice(be);
+    out
+}
+
+/// Byte spans `(start, end)` of each top-level item of the RLP list `node`,
+/// *including each item's own prefix*, relative to `node`'s start. Unlike
+/// [`decode`], this exposes the framing offsets the in-circuit builder needs to
+/// place an embedded (inlined) child.
+pub fn list_item_spans(node: &[u8]) -> Result<Vec<(usize, usize)>> {
+    let &first = node
+        .first()
+        .ok_or_else(|| MptError::Rlp("empty node".into()))?;
+    let (payload_off, payload_len) = match first {
+        0xc0..=0xf7 => (1usize, (first - 0xc0) as usize),
+        0xf8..=0xff => {
+            let lol = (first - 0xf7) as usize;
+            let (len, _) = read_len(&node[1..], lol)?;
+            (1 + lol, len)
+        }
+        _ => return Err(MptError::Rlp("node is not a list".into())),
+    };
+    let end = payload_off
+        .checked_add(payload_len)
+        .filter(|&e| e <= node.len())
+        .ok_or_else(|| MptError::Rlp("list payload out of bounds".into()))?;
+    let mut spans = Vec::new();
+    let mut off = payload_off;
+    while off < end {
+        let il = item_len(&node[off..])?;
+        let e = off
+            .checked_add(il)
+            .filter(|&e| e <= end)
+            .ok_or_else(|| MptError::Rlp("item out of bounds".into()))?;
+        spans.push((off, e));
+        off = e;
+    }
+    Ok(spans)
+}
+
+/// Total byte length (prefix + payload) of the single RLP item at the front of
+/// `input`.
+fn item_len(input: &[u8]) -> Result<usize> {
+    let &first = input
+        .first()
+        .ok_or_else(|| MptError::Rlp("unexpected end of input".into()))?;
+    Ok(match first {
+        0x00..=0x7f => 1,
+        0x80..=0xb7 => 1 + (first - 0x80) as usize,
+        0xb8..=0xbf => {
+            let lol = (first - 0xb7) as usize;
+            let (len, _) = read_len(&input[1..], lol)?;
+            1 + lol + len
+        }
+        0xc0..=0xf7 => 1 + (first - 0xc0) as usize,
+        0xf8..=0xff => {
+            let lol = (first - 0xf7) as usize;
+            let (len, _) = read_len(&input[1..], lol)?;
+            1 + lol + len
+        }
+    })
+}
+
 /// Decode exactly one RLP item that spans the whole input (no trailing bytes).
 pub fn decode(input: &[u8]) -> Result<Rlp<'_>> {
     let (item, rest) = decode_item(input)?;
@@ -179,5 +274,35 @@ mod tests {
         assert!(decode(&[0x80, 0x00]).is_err()); // trailing byte
         assert!(decode(&[0x83, b'd', b'o']).is_err()); // truncated string
         assert!(decode(&[0xb8, 0x00]).is_err()); // non-canonical length
+    }
+
+    #[test]
+    fn encode_bytes_roundtrips() {
+        for b in [
+            vec![],
+            vec![0x00],
+            vec![0x7f],
+            vec![0x80],
+            b"dog".to_vec(),
+            vec![0xABu8; 32],
+            vec![0xCDu8; 56],  // crosses into long-string form
+            vec![0xEFu8; 1024],
+        ] {
+            let enc = encode_bytes(&b);
+            assert_eq!(decode(&enc).unwrap(), Rlp::Bytes(&b), "roundtrip {} bytes", b.len());
+        }
+    }
+
+    #[test]
+    fn encode_list_roundtrips() {
+        // A leaf-shaped list: [ 30-byte compact path, 0xa0 ++ 32-byte value ].
+        let compact = vec![0x20u8; 30];
+        let mut value = vec![0xa0u8];
+        value.extend_from_slice(&[0x11u8; 32]);
+        let leaf = encode_list(&[encode_bytes(&compact), value.clone()]);
+        assert_eq!(
+            decode(&leaf).unwrap(),
+            Rlp::List(vec![Rlp::Bytes(&compact), Rlp::Bytes(&[0x11u8; 32])]),
+        );
     }
 }

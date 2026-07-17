@@ -72,17 +72,25 @@ prover; public values bound two ways.
 ## Build order (each step validated by `r1cs.satisfies` + native cross-check)
 
 1. ✅ Generic custom-R1CS prove/verify works from this crate.
-2. Circuit builder (only-ANDs: free inputs, AND gates, XOR via row substitution,
-   `const1`) → lower to `BlockR1cs` + witness; test on a small boolean function.
-3. Keccak-f[1600] as a sub-circuit; validate `r1cs.satisfies` on a real
-   permutation (input/output from `tiny_keccak::keccakf`).
-4. Keccak-256 sponge (pad + absorb + chain + squeeze) → `keccak256(node)` digest
-   wires; validate vs `crate::keccak256`.
-5. MPT path: linking-by-construction + branch mux + leaf value, over the real
-   fixture's nodes; validate against the native `mpt::verify_proof`.
-6. Public binding of `storage_root` / `value` via `PackedDirectClaim`.
-7. Prove + verify end-to-end on the real mainnet fixture.
+2. ✅ Circuit builder (only-ANDs: free inputs, AND gates, XOR via row substitution,
+   `const1`) → lower to `BlockR1cs` + witness (`circuit.rs`).
+3. ✅ Keccak-f[1600] as a sub-circuit; validated vs `tiny_keccak::keccakf`.
+4. ✅ Keccak-256 sponge (multi-block) → `keccak256(node)` digest wires
+   (`keccak_circuit.rs`), validated vs `crate::keccak256`.
+5. ✅ MPT path: link-by-construction (each on-path child slot wired to the child's
+   in-circuit digest) + **nibble-derived offsets** + **extension partial-path
+   checks** + **native leaf reconstruction** (`storage_circuit.rs`). The routing is
+   a *native* walk over the authenticated node framing rather than an in-circuit
+   mux — sound because the root binding forces the hashed nodes equal to the real
+   trie nodes (so the walk runs against the real trie). Handles branch / extension /
+   hashed leaf / inlined leaf / arbitrary depth, for storage *and* account proofs.
+6. ✅ Public binding of the root digest via fold + ρ-sumcheck folded into ONE
+   Ligerito opening (`flock_bind.rs` / `flock_storage.rs`). The leaf and every
+   framing/nibble constant are baked into the (public) R1CS instance, so a wrong
+   `(key, value)` is a different instance the committed witness cannot satisfy.
+7. ✅ Prove + verify end-to-end on the real mainnet WETH fixture — storage slot and
+   account (`tests/flock_inclusion.rs`).
 
-Steps 3–5 are the bulk (Keccak). The result is a sound, no-compromise in-circuit
-storage-proof verifier; perf is secondary (matrix Keccak is denser than flock's
-walker, which is fine for correctness).
+The result is a sound, no-compromise in-circuit MPT-inclusion verifier for storage
+and account proofs (inclusion only; trie structure is public — not ZK). Perf is
+secondary (matrix Keccak is denser than flock's walker, fine for correctness).
