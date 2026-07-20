@@ -48,6 +48,7 @@ pub mod mpt;
 pub mod nibbles;
 pub mod proof;
 pub mod rlp;
+pub mod rlp_circuit;
 pub mod sponge;
 pub mod storage_circuit;
 
