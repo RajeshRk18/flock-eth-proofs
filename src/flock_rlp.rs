@@ -30,7 +30,9 @@ use crate::keccak256;
 use crate::keccak_circuit::keccak256_full;
 use crate::nibbles::bytes_to_nibbles;
 use crate::rlp;
-use crate::rlp_circuit::{branch_payload_start, const_bytes, scan_branch, wire_child_message};
+use crate::rlp_circuit::{
+    branch_payload_start, const_bytes, scan_branch, wire_child_message, wire_inlined_leaf_message,
+};
 use crate::storage_circuit::native_leaf;
 
 /// Byte-major reorder of keccak output wires (lane `(b/8)*64+8*(b%8)+bit` →
@@ -48,9 +50,20 @@ fn byte_major(raw: &[Lin]) -> Vec<Lin> {
 pub enum NodeDesc {
     /// A 17-item branch: bytes are private witness, routing is scanned in-circuit.
     Branch { len: usize, payload_start: usize },
+    /// A branch whose on-path item is an **inlined leaf** (the deepest node): the
+    /// leaf (public) is pinned in-place; siblings stay private witness.
+    BranchLeaf { len: usize, payload_start: usize },
     /// A 2-item extension consuming `plen` key nibbles: fully public (its compact
     /// path is a function of the key), so built from constants + a wired child.
     Ext { plen: usize },
+}
+
+/// How the deepest node terminates the path.
+enum Leaf {
+    /// Deepest node's on-path child is `keccak(native_leaf)` (a 32-byte hash).
+    Hashed([u8; 32]),
+    /// Deepest node (a `BranchLeaf`) embeds `native_leaf` inline.
+    Inlined(Vec<u8>),
 }
 
 /// RLP list header for a payload of `payload_len` bytes.
@@ -83,6 +96,7 @@ fn ext_prefix(key: &[u8; 32], depth: usize, plen: usize) -> (Vec<u8>, usize, usi
 /// Per-node build recipe resolved from a [`NodeDesc`] + key.
 enum NodeBuild {
     Branch { len: usize, payload_start: usize, nibble: usize },
+    BranchLeaf { len: usize, payload_start: usize, nibble: usize },
     Ext { prefix: Vec<u8>, child_off: usize, len: usize },
 }
 
@@ -95,6 +109,10 @@ fn build_plans(descs: &[NodeDesc], key: &[u8; 32]) -> (Vec<NodeBuild>, usize) {
         match *d {
             NodeDesc::Branch { len, payload_start } => {
                 plans.push(NodeBuild::Branch { len, payload_start, nibble: nibbles[depth] as usize });
+                depth += 1;
+            }
+            NodeDesc::BranchLeaf { len, payload_start } => {
+                plans.push(NodeBuild::BranchLeaf { len, payload_start, nibble: nibbles[depth] as usize });
                 depth += 1;
             }
             NodeDesc::Ext { plen } => {
@@ -123,7 +141,7 @@ pub struct BranchChain {
 /// Build the in-circuit-RLP chain for `[root, …, parent-of-leaf]` (branches and
 /// extensions). Each node's on-path child is wired to the next node's in-circuit
 /// digest; the deepest node's child is the public `leaf_hash`.
-fn build_chain(descs: &[NodeDesc], key: &[u8; 32], leaf_hash: &[u8; 32]) -> BranchChain {
+fn build_chain(descs: &[NodeDesc], key: &[u8; 32], leaf: &Leaf) -> BranchChain {
     let (plans, _depth) = build_plans(descs, key);
     let n = plans.len();
     let mut c = Circuit::new();
@@ -131,7 +149,10 @@ fn build_chain(descs: &[NodeDesc], key: &[u8; 32], leaf_hash: &[u8; 32]) -> Bran
 
     for i in (0..n).rev() {
         let child: Vec<Vec<Lin>> = if i + 1 == n {
-            const_bytes(leaf_hash)
+            match leaf {
+                Leaf::Hashed(h) => const_bytes(h),
+                Leaf::Inlined(_) => Vec::new(), // deepest node pins the leaf itself
+            }
         } else {
             regroup(&digests[i + 1])
         };
@@ -141,6 +162,18 @@ fn build_chain(descs: &[NodeDesc], key: &[u8; 32], leaf_hash: &[u8; 32]) -> Bran
                 let scan = scan_branch(&mut c, &nb, *payload_start, len - payload_start);
                 let msg =
                     wire_child_message(&mut c, &nb, &scan, *payload_start, *len, *nibble, &child);
+                keccak256_full(&mut c, &msg, *len)
+            }
+            NodeBuild::BranchLeaf { len, payload_start, nibble } => {
+                let leaf_bytes = match leaf {
+                    Leaf::Inlined(b) => b.as_slice(),
+                    Leaf::Hashed(_) => unreachable!("BranchLeaf requires an inlined leaf"),
+                };
+                let nb: Vec<Lin> = (0..len * 8).map(|_| c.input()).collect();
+                let scan = scan_branch(&mut c, &nb, *payload_start, len - payload_start);
+                let msg = wire_inlined_leaf_message(
+                    &mut c, &nb, &scan, *payload_start, *len, *nibble, leaf_bytes,
+                );
                 keccak256_full(&mut c, &msg, *len)
             }
             NodeBuild::Ext { prefix, child_off, len } => {
@@ -179,7 +212,7 @@ impl BranchChain {
         let n = self.descs.len();
         let mut v = Vec::new();
         for i in (0..n).rev() {
-            if matches!(self.descs[i], NodeDesc::Branch { .. }) {
+            if matches!(self.descs[i], NodeDesc::Branch { .. } | NodeDesc::BranchLeaf { .. }) {
                 for &byte in nodes[i] {
                     for j in 0..8 {
                         v.push((byte >> j) & 1 == 1);
@@ -213,11 +246,11 @@ fn pcs_params(m: usize) -> PcsParams {
     PcsParams { m, log_inv_rate: 1, log_batch_size: 6, profile: PROFILE }
 }
 
-fn absorb_statement<Ch: Challenger>(ch: &mut Ch, root: &[u8; 32], key: &[u8; 32], value: &[u8; 32]) {
+fn absorb_statement<Ch: Challenger>(ch: &mut Ch, root: &[u8; 32], key: &[u8; 32], trie_value: &[u8]) {
     ch.observe_label(b"flock-eth-proofs/rlp-inclusion-v1");
     ch.observe_bytes(root);
     ch.observe_bytes(key);
-    ch.observe_bytes(value);
+    ch.observe_bytes(trie_value);
 }
 
 fn x_outer_full(p: &QuirkyPoint) -> Vec<F128> {
@@ -249,9 +282,19 @@ fn descs(hashed: &[&[u8]], key: &[u8; 32]) -> Result<(Vec<NodeDesc>, usize)> {
     let mut depth = 0usize;
     for (i, &node) in hashed.iter().enumerate() {
         let items = rlp::decode(node)?.into_list()?;
+        let last = i + 1 == hashed.len();
         match items.len() {
             17 => {
-                out.push(NodeDesc::Branch { len: node.len(), payload_start: branch_payload_start(node) });
+                let inlined_leaf = matches!(items.get(nibbles[depth] as usize), Some(rlp::Rlp::List(_)));
+                if inlined_leaf && !last {
+                    return Err(MptError::Unsupported(depth, "inlined non-terminal child".into()));
+                }
+                let ps = branch_payload_start(node);
+                out.push(if inlined_leaf {
+                    NodeDesc::BranchLeaf { len: node.len(), payload_start: ps }
+                } else {
+                    NodeDesc::Branch { len: node.len(), payload_start: ps }
+                });
                 depth += 1;
             }
             2 => {
@@ -271,23 +314,30 @@ fn descs(hashed: &[&[u8]], key: &[u8; 32]) -> Result<(Vec<NodeDesc>, usize)> {
     Ok((out, depth))
 }
 
-/// Prove `slot -> value` under `storage_root` with the node bytes private.
-/// `hashed` are the branch nodes `[root, …, parent-of-leaf]`.
-pub fn prove_storage_rlp(
-    storage_root: &[u8; 32],
-    slot: &[u8; 32],
-    value: &[u8; 32],
+/// The deepest node's leaf binding: an inlined leaf (pinned) if the last node is a
+/// `BranchLeaf`, else the leaf's hash (wired at the deepest on-path slot).
+fn leaf_binding(node_descs: &[NodeDesc], key: &[u8; 32], depth: usize, trie_value: &[u8]) -> Leaf {
+    let native = native_leaf(key, depth, trie_value);
+    if matches!(node_descs.last(), Some(NodeDesc::BranchLeaf { .. })) {
+        Leaf::Inlined(native)
+    } else {
+        Leaf::Hashed(keccak256(&native))
+    }
+}
+
+/// Prove `trie[root]` maps `key` to `trie_value` (the RLP value at the leaf) with
+/// the node bytes private. `hashed` are the path nodes `[root, …, parent-of-leaf]`
+/// (the leaf may be a separate hashed node — excluded — or inlined in the last).
+pub fn prove_inclusion_rlp(
+    root: &[u8; 32],
+    key: &[u8; 32],
+    trie_value: &[u8],
     hashed: &[&[u8]],
 ) -> Result<RlpProof> {
-    if value == &[0u8; 32] {
-        return Err(MptError::NotIncluded(0));
-    }
-    let key = keccak256(slot);
-    let trie_value = rlp::encode_bytes(account::minimal(value));
-    let (node_descs, depth) = descs(hashed, &key)?;
-    let leaf_hash = keccak256(&native_leaf(&key, depth, &trie_value));
+    let (node_descs, depth) = descs(hashed, key)?;
+    let leaf = leaf_binding(&node_descs, key, depth, trie_value);
 
-    let chain = build_chain(&node_descs, &key, &leaf_hash);
+    let chain = build_chain(&node_descs, key, &leaf);
     let low = chain.circuit.build_min_m(22);
     let z = {
         // witness = branch node bytes replicated across blocks (via Circuit::witness).
@@ -301,7 +351,7 @@ pub fn prove_storage_rlp(
     let r1cs = &low.r1cs;
 
     let mut ch = FsChallenger::new(b"flock-eth-proofs/rlp-inclusion");
-    absorb_statement(&mut ch, storage_root, &key, value);
+    absorb_statement(&mut ch, root, key, trie_value);
 
     let a_packed = r1cs.apply_a_packed(&z_packed);
     let b_packed = r1cs.apply_b_packed(&z_packed);
@@ -314,7 +364,7 @@ pub fn prove_storage_rlp(
     let w0 = chain.digest_word0;
     let g = [core.z_packed[w0], core.z_packed[w0 + 1]];
     let rho = ch.sample_f128();
-    let (w, _rhs) = root_weights(rho, storage_root);
+    let (w, _rhs) = root_weights(rho, root);
     let (fold, r) = fold_prove(w, g, &mut ch);
     let extra = fold_claim(w0, r, fold.g_at_point, params.m);
 
@@ -344,20 +394,18 @@ pub fn prove_storage_rlp(
     })
 }
 
-/// Verify an in-circuit-RLP storage proof. The verifier rebuilds the circuit from
-/// the public `(node_lens, payload_starts)` + key + value — never the node bytes.
-pub fn verify_storage_rlp(
+/// Verify an in-circuit-RLP inclusion proof. The verifier rebuilds the circuit
+/// from the public per-node descriptors + key + trie_value — never the node bytes.
+pub fn verify_inclusion_rlp(
     proof: &RlpProof,
-    storage_root: &[u8; 32],
-    slot: &[u8; 32],
-    value: &[u8; 32],
+    root: &[u8; 32],
+    key: &[u8; 32],
+    trie_value: &[u8],
 ) -> std::result::Result<(), RlpError> {
-    let key = keccak256(slot);
-    let trie_value = rlp::encode_bytes(account::minimal(value));
-    let (_plans, depth) = build_plans(&proof.descs, &key);
-    let leaf_hash = keccak256(&native_leaf(&key, depth, &trie_value));
+    let (_plans, depth) = build_plans(&proof.descs, key);
+    let leaf = leaf_binding(&proof.descs, key, depth, trie_value);
 
-    let chain = build_chain(&proof.descs, &key, &leaf_hash);
+    let chain = build_chain(&proof.descs, key, &leaf);
     let low = chain.circuit.build_min_m(22);
     if low.m != proof.m || chain.digest_word0 != proof.digest_word0 {
         return Err(RlpError::Shape("circuit shape mismatch".into()));
@@ -366,7 +414,7 @@ pub fn verify_storage_rlp(
     let params = pcs_params(low.m);
 
     let mut ch = FsChallenger::new(b"flock-eth-proofs/rlp-inclusion");
-    absorb_statement(&mut ch, storage_root, &key, value);
+    absorb_statement(&mut ch, root, key, trie_value);
 
     let (ab, c) = verifier::verify_core(
         r1cs, &proof.zerocheck, &proof.lincheck, &proof.commitment,
@@ -375,7 +423,7 @@ pub fn verify_storage_rlp(
     .map_err(RlpError::Core)?;
 
     let rho = ch.sample_f128();
-    let (w, rhs) = root_weights(rho, storage_root);
+    let (w, rhs) = root_weights(rho, root);
     let r = fold_verify(&proof.fold, w, rhs, &mut ch).map_err(RlpError::Fold)?;
     let claim_pt = fold_claim_point(proof.digest_word0, r, proof.m);
     let pd = PackedDirectClaimRef { point: &claim_pt, value: proof.fold.g_at_point };
@@ -392,6 +440,33 @@ pub fn verify_storage_rlp(
         std::slice::from_ref(&pd), &proof.pcs_open, &v_config, &mut ch,
     )
     .map_err(RlpError::Pcs)
+}
+
+/// Prove `slot -> value` under `storage_root` with the node bytes private.
+pub fn prove_storage_rlp(
+    storage_root: &[u8; 32],
+    slot: &[u8; 32],
+    value: &[u8; 32],
+    hashed: &[&[u8]],
+) -> Result<RlpProof> {
+    if value == &[0u8; 32] {
+        return Err(MptError::NotIncluded(0));
+    }
+    let key = keccak256(slot);
+    let trie_value = rlp::encode_bytes(account::minimal(value));
+    prove_inclusion_rlp(storage_root, &key, &trie_value, hashed)
+}
+
+/// Verify an in-circuit-RLP storage proof for `slot -> value` under `storage_root`.
+pub fn verify_storage_rlp(
+    proof: &RlpProof,
+    storage_root: &[u8; 32],
+    slot: &[u8; 32],
+    value: &[u8; 32],
+) -> std::result::Result<(), RlpError> {
+    let key = keccak256(slot);
+    let trie_value = rlp::encode_bytes(account::minimal(value));
+    verify_inclusion_rlp(proof, storage_root, &key, &trie_value)
 }
 
 #[cfg(test)]
@@ -440,9 +515,9 @@ mod tests {
         let key = keccak256(&slot);
         let trie_value = rlp::encode_bytes(account::minimal(&value));
         let (node_descs, depth) = descs(&hashed, &key).unwrap();
-        let leaf_hash = keccak256(&native_leaf(&key, depth, &trie_value));
+        let leaf = leaf_binding(&node_descs, &key, depth, &trie_value);
 
-        let chain = build_chain(&node_descs, &key, &leaf_hash);
+        let chain = build_chain(&node_descs, &key, &leaf);
         let low = chain.circuit.build();
         let val = chain.circuit.eval(&chain.witness_bits(&hashed), low.k);
         for i in 0..32 {
@@ -510,5 +585,50 @@ mod tests {
         bad[0] ^= 1;
         assert!(verify_storage_rlp(&proof, &root, &slot_a, &bad).is_err(), "wrong value");
         eprintln!("in-circuit-RLP prove/verify OK through an extension node ({} nodes)", hashed.len());
+    }
+
+    /// One branch node: on-path child `child` (inlined list bytes if `embedded`,
+    /// else its 32-byte hash) at slot `nib`, plus one 32-byte sibling.
+    fn branch(nib: usize, child: &[u8], embedded: bool, sibling: [u8; 32]) -> Vec<u8> {
+        let mut items: Vec<Vec<u8>> = (0..17).map(|_| vec![0x80u8]).collect();
+        items[nib] = if embedded { child.to_vec() } else { rlp::encode_bytes(child) };
+        items[(nib + 7) % 16] = rlp::encode_bytes(&sibling);
+        rlp::encode_list(&items)
+    }
+
+    #[test]
+    fn incircuit_rlp_inlined_leaf_path() {
+        // Depth-9 path whose leaf (value = 1) is < 32 bytes ⇒ inlined into its
+        // parent branch; siblings stay private, the leaf is pinned in-circuit.
+        let key = keccak256(b"inlined-rlp-leaf-key");
+        let nibs = bytes_to_nibbles(&key);
+        let depth = 9usize;
+        let trie_value = rlp::encode_bytes(&[1u8]); // rlp(1)
+        let leaf = native_leaf(&key, depth, &trie_value);
+        assert!(leaf.len() < 32, "leaf must be inlinable, got {}", leaf.len());
+
+        let mut nodes_rev: Vec<Vec<u8>> = Vec::new();
+        let mut child = leaf.clone();
+        let mut embedded = true;
+        for d in (0..depth).rev() {
+            let sibling = keccak256(format!("sib-{d}").as_bytes());
+            let node = branch(nibs[d] as usize, &child, embedded, sibling);
+            child = keccak256(&node).to_vec();
+            embedded = false;
+            nodes_rev.push(node);
+        }
+        nodes_rev.reverse();
+        let root = keccak256(&nodes_rev[0]);
+        let hashed: Vec<&[u8]> = nodes_rev.iter().map(|v| v.as_slice()).collect();
+
+        // The last node is detected as a BranchLeaf (inlined on-path leaf).
+        let (node_descs, _) = descs(&hashed, &key).unwrap();
+        assert!(matches!(node_descs.last(), Some(NodeDesc::BranchLeaf { .. })), "want inlined leaf");
+
+        let proof = prove_inclusion_rlp(&root, &key, &trie_value, &hashed).expect("prove");
+        verify_inclusion_rlp(&proof, &root, &key, &trie_value).expect("verify");
+        let bad = rlp::encode_bytes(&[2u8]);
+        assert!(verify_inclusion_rlp(&proof, &root, &key, &bad).is_err(), "wrong value");
+        eprintln!("in-circuit-RLP prove/verify OK with an inlined leaf (depth {depth}, bytes private)");
     }
 }

@@ -231,6 +231,44 @@ pub fn const_bytes(bytes: &[u8; 32]) -> Vec<Vec<Lin>> {
     bytes.iter().map(|&b| const_bits(b as u32, 8)).collect()
 }
 
+/// Build the Keccak message for a branch node whose on-path item (`#nibble`) is an
+/// **inlined leaf** — pinned to the public `leaf` bytes (a function of key+value)
+/// rather than a wired hash. The whole item (its `0xc…` prefix included) is
+/// selected by `count == nibble+1` and aligned by `rem`: within an item of `L`
+/// bytes the byte index is `(L-1) - rem`, so `leaf[(L-1) - rem]` is pinned at each
+/// masked position. Non-item bytes pass through from the witness `nb`.
+pub fn wire_inlined_leaf_message(
+    c: &mut Circuit,
+    nb: &[Lin],
+    scan: &ScanWires,
+    payload_start: usize,
+    node_len: usize,
+    nibble: usize,
+    leaf: &[u8],
+) -> Vec<Lin> {
+    let l = leaf.len();
+    // reversed[r] = leaf[(L-1) - r], padded to 64 (rem is 6 bits).
+    let reversed: Vec<Vec<Lin>> = (0..64)
+        .map(|r| if r < l { const_bits(leaf[l - 1 - r] as u32, 8) } else { const_bits(0, 8) })
+        .collect();
+    let mut msg = Vec::with_capacity(node_len * 8);
+    for q in 0..node_len {
+        if q < payload_start {
+            msg.extend((0..8).map(|j| nb[8 * q + j].clone()));
+            continue;
+        }
+        let p = q - payload_start;
+        let in_item = eq_const(c, &scan.count[p], nibble as u32 + 1); // includes the prefix
+        let leaf_at = select(c, &reversed, &scan.rem[p]); // 6-bit index
+        for j in 0..8 {
+            let d = c.xor(&leaf_at[j], &nb[8 * q + j]);
+            let sd = c.and(&in_item, &d);
+            msg.push(c.xor(&nb[8 * q + j], &sd));
+        }
+    }
+    msg
+}
+
 /// Payload byte offset of a branch node's items (skip the outer list header).
 pub fn branch_payload_start(node: &[u8]) -> usize {
     match node[0] {

@@ -24,18 +24,35 @@ arbitrary depth. Verified end-to-end on the real mainnet WETH fixture (storage s
 + account) and synthetic extension / inlined-leaf paths; wrong root / value / slot /
 account are all rejected (`tests/flock_inclusion.rs`).
 
+## Two prover paths
+
+* **Native-RLP (`flock_storage`)** — the sound default. RLP parsing + nibble
+  routing are a native walk over public, hash-authenticated templates; only Keccak
+  + linking are in-circuit. Cheapest; the trie structure *and* node bytes are
+  public (fine for public Ethereum proofs). Storage + account.
+* **In-circuit-RLP (`flock_rlp`)** — the node bytes are **private witness**. An
+  in-circuit columnar RLP scan ([`rlp_circuit`]) locates item `#nibble` and a
+  mask-driven, `rem`-aligned wiring places the child there — no data-dependent
+  offset, and **no RLC** (Flock builds Keccak inline, so bytes sit at fixed
+  positions and routing is a per-position mask, not a lookup key). The verifier
+  gets only the per-node structure (lengths / kinds), never the bytes, so sibling
+  hashes / node contents stay hidden. Covers branches, extensions, hashed leaves,
+  and inlined (<32-byte) leaves, at any depth. Validated end-to-end on the real
+  mainnet WETH storage slot (6 branches, bytes private) + synthetic extension /
+  inlined-leaf paths; wrong root / value / slot rejected.
+
 ## Honest limitations (NOT soundness compromises)
 
 * **Inclusion only.** Proving a slot is *absent* (exclusion) is out of scope; the
   native `mpt::verify_proof` still handles exclusion.
-* **Public trie structure (not zero-knowledge).** The node framing/occupancy
-  templates are public. Ethereum proofs are public data and the templates are
-  authenticated by the hash chain, so this is a *privacy*, not a *soundness*,
-  property. Hiding structure would need in-circuit RLP parsing with data-dependent
-  offset MUXing — a much larger, separate effort.
-* **Unsupported shapes are rejected, never mis-accepted.** An inlined *non-terminal*
-  child or a branch-terminated 64-nibble key returns a clear `MptError` (both are
-  essentially impossible for real keccak-keyed tries).
+* **Node *sizes* are public even in `flock_rlp`.** The R1CS shape depends on node
+  lengths, so the structure (depth, sizes) leaks; the *contents* (sibling hashes)
+  are hidden. Full size-hiding would require padding every node/path to a fixed
+  maximum — a separate cost trade-off, not a soundness issue.
+* **Long-form RLP prefixes** (`0xb8+`/`0xf8+`) are not handled by the in-circuit
+  scanner; they never occur as branch children (≤ 32 bytes). `flock_rlp` v1 also
+  handles branch/extension paths (an inlined non-terminal child is rejected).
+* **Unsupported shapes are rejected, never mis-accepted.**
 
 Foundational steps: 0 (only-ANDs circuit builder), 1 (keccak-f[1600]),
 2 (keccak256 sponge), 3 (multi-block via per-round `commit`), 4 (`flock_bind`:
