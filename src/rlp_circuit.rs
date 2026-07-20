@@ -176,6 +176,58 @@ impl ScanWires {
     }
 }
 
+/// Select `vals[idx]` by the LSB-first `idx_bits` (`vals.len() == 2^idx_bits.len()`),
+/// a balanced MUX tree. Each value is a bit-vector of equal length.
+fn select(c: &mut Circuit, vals: &[Vec<Lin>], idx_bits: &[Lin]) -> Vec<Lin> {
+    let mut layer = vals.to_vec();
+    for bit in idx_bits {
+        let half = layer.len() / 2;
+        layer = (0..half).map(|k| mux(c, bit, &layer[2 * k + 1], &layer[2 * k])).collect();
+    }
+    layer.into_iter().next().unwrap()
+}
+
+/// Build the Keccak message for a branch node whose on-path child (item `nibble`)
+/// is wired to `child` (a 32-byte digest, byte-major, each entry 8 LSB-first bits).
+/// Non-child bytes pass through from the witness `nb` (`nb[8*q+j]` = bit `j` of
+/// node byte `q`). The child bytes are placed by the scan mask and aligned by
+/// `rem` (child-byte index `= 31 - rem`, i.e. the bitwise-NOT of `rem`'s low 5
+/// bits) — no data-dependent offset is used.
+pub fn wire_child_message(
+    c: &mut Circuit,
+    nb: &[Lin],
+    scan: &ScanWires,
+    payload_start: usize,
+    node_len: usize,
+    nibble: usize,
+    child: &[Vec<Lin>],
+) -> Vec<Lin> {
+    assert_eq!(child.len(), 32);
+    let mask = scan.on_path_child(c, nibble);
+    let mut msg = Vec::with_capacity(node_len * 8);
+    for q in 0..node_len {
+        if q < payload_start {
+            msg.extend((0..8).map(|j| nb[8 * q + j].clone()));
+            continue;
+        }
+        let p = q - payload_start;
+        let idx_bits: Vec<Lin> = (0..5).map(|t| c.not(&scan.rem[p][t])).collect();
+        let cd_at = select(c, child, &idx_bits); // child byte at this position
+        for j in 0..8 {
+            // msg = mask ? cd_at : witness  (constructive; no naked equality).
+            let d = c.xor(&cd_at[j], &nb[8 * q + j]);
+            let sd = c.and(&mask[p], &d);
+            msg.push(c.xor(&nb[8 * q + j], &sd));
+        }
+    }
+    msg
+}
+
+/// A 32-byte value as 32 constant 8-bit (LSB-first) bit-vectors.
+pub fn const_bytes(bytes: &[u8; 32]) -> Vec<Vec<Lin>> {
+    bytes.iter().map(|&b| const_bits(b as u32, 8)).collect()
+}
+
 /// Payload byte offset of a branch node's items (skip the outer list header).
 pub fn branch_payload_start(node: &[u8]) -> usize {
     match node[0] {
@@ -275,5 +327,45 @@ mod tests {
         assert_eq!(&got[..], real_hash, "reconstructed on-path child hash");
 
         assert!(low.r1cs.satisfies(&c.witness(&in_bits, &low)), "scan R1CS satisfied");
+    }
+
+    #[test]
+    fn mask_driven_child_wiring_places_child_exactly() {
+        let node = branch_node();
+        let spans = list_item_spans(&node).unwrap();
+        let payload_start = branch_payload_start(&node);
+        let payload_len = node.len() - payload_start;
+        let nibble = (0..17).find(|&i| spans[i].1 - spans[i].0 == 33).unwrap();
+
+        let mut c = Circuit::new();
+        let nb: Vec<Lin> = (0..node.len() * 8).map(|_| c.input()).collect();
+        let scan = scan_branch(&mut c, &nb, payload_start, payload_len);
+
+        // Distinct child [0,1,…,31] so both position AND order are validated.
+        let child_bytes: [u8; 32] = std::array::from_fn(|b| b as u8);
+        let child = const_bytes(&child_bytes);
+        let msg = wire_child_message(&mut c, &nb, &scan, payload_start, node.len(), nibble, &child);
+
+        let low = c.build();
+        let in_bits: Vec<bool> = node
+            .iter()
+            .flat_map(|&b| (0..8).map(move |j| (b >> j) & 1 == 1))
+            .collect();
+        let val = c.eval(&in_bits, low.k);
+
+        // Expected message = node with item #nibble's 32 hash bytes replaced by 0..31.
+        let (hs, _he) = spans[nibble];
+        let mut expected = node.clone();
+        expected[hs + 1..hs + 33].copy_from_slice(&child_bytes);
+        for q in 0..node.len() {
+            for j in 0..8 {
+                assert_eq!(
+                    Circuit::read(&msg[8 * q + j], &val),
+                    (expected[q] >> j) & 1 == 1,
+                    "message byte {q} bit {j}"
+                );
+            }
+        }
+        assert!(low.r1cs.satisfies(&c.witness(&in_bits, &low)), "wiring R1CS satisfied");
     }
 }

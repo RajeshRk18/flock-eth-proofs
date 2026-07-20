@@ -148,6 +148,41 @@ fn mainnet_weth_account() {
 }
 
 // ---------------------------------------------------------------------------
+// Real mainnet fixture: storage slot with IN-CIRCUIT RLP (private node bytes).
+// ---------------------------------------------------------------------------
+
+#[test]
+fn mainnet_weth_storage_incircuit_rlp() {
+    use flock_eth_proofs::flock_rlp::{prove_storage_rlp, verify_storage_rlp};
+    let Some(f) = load_fixture() else { return };
+    let storage_root = unhex32(&f.proof.storage_hash).unwrap();
+
+    for sp in &f.proof.storage_proof {
+        let slot = word32(&sp.key);
+        let value = word32(&sp.value);
+        if value == [0u8; 32] {
+            continue;
+        }
+        let nodes: Vec<Vec<u8>> = sp.proof.iter().map(|s| unhex(s).unwrap()).collect();
+        // All-branch path: hashed = everything but the leaf.
+        let hashed: Vec<&[u8]> = nodes[..nodes.len() - 1].iter().map(|v| v.as_slice()).collect();
+
+        let proof = prove_storage_rlp(&storage_root, &slot, &value, &hashed).expect("prove");
+        verify_storage_rlp(&proof, &storage_root, &slot, &value).expect("verify");
+
+        let mut bad = value;
+        bad[31] ^= 1;
+        assert!(verify_storage_rlp(&proof, &storage_root, &slot, &bad).is_err(), "wrong value");
+
+        eprintln!(
+            "in-circuit-RLP proved WETH storage slot {} ({} branch nodes, bytes private)",
+            sp.key,
+            hashed.len()
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Synthetic path containing an EXTENSION node (two keys sharing a nibble prefix).
 // ---------------------------------------------------------------------------
 
