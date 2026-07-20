@@ -29,8 +29,11 @@
 //! payload bytes then carry `rem = 31…0`, so the child-hash byte index is
 //! `31 - rem`.
 //!
-//! This v1 handles the common branch payload (empty `0x80` / 32-byte-hash `0xa0`
-//! items); generic length forms and extension/leaf nodes are follow-ups.
+//! The scan handles all short-form branch items — empty (`0x80`), 32-byte hash
+//! (`0xa0`), inlined string/list children (`0x8x`/`0xcx`), and single bytes — via
+//! the uniform rule "a starting item owes `bit7 ? (byte & 0x3f) : 0` payload
+//! bytes." Long-form prefixes (`0xb8+`/`0xf8+`) never appear as branch children
+//! (children are ≤ 32 bytes).
 
 use crate::circuit::{Circuit, Lin};
 
@@ -137,13 +140,13 @@ pub fn scan_branch(
 
         // Starting a new item iff nothing is owed from the previous one.
         let start = is_zero(c, &prev_rem);
-        // 0xa0 ⇒ a 32-byte-hash item (else 0x80 empty).
-        let is_a0 = eq_const(c, &byte, 0xa0);
-        let hash_start = c.and(&start, &is_a0);
 
-        // rem := start ? (hash ? 32 : 0) : prev_rem - 1.
-        let mut rem_start = const_bits(0, 6);
-        rem_start[5] = hash_start.clone(); // 32 = 1<<5
+        // Payload bytes a *starting* item owes: for a short-form RLP prefix that is
+        // `bit7 ? (byte & 0x3f) : 0` — empty `0x80`→0, hash `0xa0`→32, inlined
+        // string/list `0x8x/0xcx+len`→len, single byte `<0x80`→0.
+        let b7 = &byte[7];
+        let rem_start: Vec<Lin> = (0..6).map(|t| c.and(b7, &byte[t])).collect();
+        // rem := start ? rem_start : prev_rem - 1.
         let rem_cont = dec(c, &prev_rem);
         let rem = mux(c, &start, &rem_start, &rem_cont);
         let rem = commit_bits(c, &rem);
@@ -327,6 +330,50 @@ mod tests {
         assert_eq!(&got[..], real_hash, "reconstructed on-path child hash");
 
         assert!(low.r1cs.satisfies(&c.witness(&in_bits, &low)), "scan R1CS satisfied");
+    }
+
+    #[test]
+    fn scan_handles_inlined_sibling() {
+        // A branch with an on-path hash at slot 0 and an inlined (<32-byte) list
+        // sibling at slot 3 — exercises the generalized length rule.
+        let hash = keccak256(b"on-path-child");
+        let mut items: Vec<Vec<u8>> = (0..17).map(|_| vec![0x80u8]).collect();
+        items[0] = rlp::encode_bytes(&hash);
+        items[3] = rlp::encode_list(&[vec![0x01], vec![0x02, 0x03]]); // inlined list
+        let node = rlp::encode_list(&items);
+        let spans = list_item_spans(&node).unwrap();
+        let payload_start = branch_payload_start(&node);
+        let payload_len = node.len() - payload_start;
+
+        let mut c = Circuit::new();
+        let nb: Vec<Lin> = (0..node.len() * 8).map(|_| c.input()).collect();
+        let scan = scan_branch(&mut c, &nb, payload_start, payload_len);
+        let mask = scan.on_path_child(&mut c, 0); // slot 0 is the hash
+
+        let low = c.build();
+        let in_bits: Vec<bool> = node
+            .iter()
+            .flat_map(|&b| (0..8).map(move |j| (b >> j) & 1 == 1))
+            .collect();
+        let val = c.eval(&in_bits, low.k);
+
+        let item_of = |pos: usize| spans.iter().position(|&(s, e)| pos >= s && pos < e).unwrap();
+        for p in 0..payload_len {
+            let pos = payload_start + p;
+            let idx = item_of(pos);
+            assert_eq!(Circuit::read(&scan.is_start[p], &val), pos == spans[idx].0, "is_start {p}");
+            assert_eq!(read_int(&scan.count[p], &val), idx as u32 + 1, "count {p}");
+        }
+        // Item 0's 32 hash bytes are still cleanly extracted past the inlined sibling.
+        let mut got = [0u8; 32];
+        for p in 0..payload_len {
+            if Circuit::read(&mask[p], &val) {
+                let idx = 31 - read_int(&scan.rem[p], &val) as usize;
+                got[idx] = node[payload_start + p];
+            }
+        }
+        assert_eq!(got, hash, "on-path hash past an inlined sibling");
+        assert!(low.r1cs.satisfies(&c.witness(&in_bits, &low)));
     }
 
     #[test]

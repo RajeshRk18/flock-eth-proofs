@@ -42,45 +42,126 @@ fn byte_major(raw: &[Lin]) -> Vec<Lin> {
         .collect()
 }
 
-/// A built all-branch inclusion circuit (node bytes are the witness inputs).
+/// Public structural descriptor of a hashed node (carries no byte values). The
+/// verifier rebuilds the exact circuit from these + the public key.
+#[derive(Clone, Debug)]
+pub enum NodeDesc {
+    /// A 17-item branch: bytes are private witness, routing is scanned in-circuit.
+    Branch { len: usize, payload_start: usize },
+    /// A 2-item extension consuming `plen` key nibbles: fully public (its compact
+    /// path is a function of the key), so built from constants + a wired child.
+    Ext { plen: usize },
+}
+
+/// RLP list header for a payload of `payload_len` bytes.
+fn list_header(payload_len: usize) -> Vec<u8> {
+    if payload_len <= 55 {
+        return vec![0xc0 + payload_len as u8];
+    }
+    let be = payload_len.to_be_bytes();
+    let first = be.iter().position(|&x| x != 0).unwrap();
+    let be = &be[first..];
+    let mut h = vec![0xf7 + be.len() as u8];
+    h.extend_from_slice(be);
+    h
+}
+
+/// The constant prefix bytes `header ++ rlp(compact) ++ 0xa0` of an extension
+/// node consuming `plen` nibbles at `depth`, plus the child-hash byte offset.
+fn ext_prefix(key: &[u8; 32], depth: usize, plen: usize) -> (Vec<u8>, usize, usize) {
+    let nibbles = bytes_to_nibbles(key);
+    let compact = crate::nibbles::encode_compact(&nibbles[depth..depth + plen], false);
+    let compact_item = rlp::encode_bytes(&compact);
+    let payload_len = compact_item.len() + 33; // + (0xa0 ++ 32-byte child)
+    let mut prefix = list_header(payload_len);
+    prefix.extend_from_slice(&compact_item);
+    prefix.push(0xa0);
+    let child_off = prefix.len();
+    (prefix.clone(), child_off, child_off + 32)
+}
+
+/// Per-node build recipe resolved from a [`NodeDesc`] + key.
+enum NodeBuild {
+    Branch { len: usize, payload_start: usize, nibble: usize },
+    Ext { prefix: Vec<u8>, child_off: usize, len: usize },
+}
+
+/// Resolve descriptors into build recipes and the total nibble depth consumed.
+fn build_plans(descs: &[NodeDesc], key: &[u8; 32]) -> (Vec<NodeBuild>, usize) {
+    let nibbles = bytes_to_nibbles(key);
+    let mut depth = 0usize;
+    let mut plans = Vec::with_capacity(descs.len());
+    for d in descs {
+        match *d {
+            NodeDesc::Branch { len, payload_start } => {
+                plans.push(NodeBuild::Branch { len, payload_start, nibble: nibbles[depth] as usize });
+                depth += 1;
+            }
+            NodeDesc::Ext { plen } => {
+                let (prefix, child_off, len) = ext_prefix(key, depth, plen);
+                plans.push(NodeBuild::Ext { prefix, child_off, len });
+                depth += plen;
+            }
+        }
+    }
+    (plans, depth)
+}
+
+fn regroup(digest256: &[Lin]) -> Vec<Vec<Lin>> {
+    (0..32).map(|b| (0..8).map(|j| digest256[8 * b + j].clone()).collect()).collect()
+}
+
+/// A built inclusion circuit (branch node bytes are the witness inputs).
 pub struct BranchChain {
     pub circuit: Circuit,
     /// Root digest wires, byte-major, in a 256-aligned 2-word region.
     pub digest: Vec<Lin>,
     pub digest_word0: usize,
-    node_lens: Vec<usize>,
+    descs: Vec<NodeDesc>,
 }
 
-/// Build the in-circuit-RLP chain for branch nodes `[root, …, parent-of-leaf]`.
-/// `nibbles[i]` (the public key nibble at depth `i`) selects each on-path child;
-/// the deepest node's child is the public `leaf_hash`.
-pub fn build_branch_chain(
-    node_lens: &[usize],
-    payload_starts: &[usize],
-    nibbles: &[usize],
-    leaf_hash: &[u8; 32],
-) -> BranchChain {
-    let n = node_lens.len();
+/// Build the in-circuit-RLP chain for `[root, …, parent-of-leaf]` (branches and
+/// extensions). Each node's on-path child is wired to the next node's in-circuit
+/// digest; the deepest node's child is the public `leaf_hash`.
+fn build_chain(descs: &[NodeDesc], key: &[u8; 32], leaf_hash: &[u8; 32]) -> BranchChain {
+    let (plans, _depth) = build_plans(descs, key);
+    let n = plans.len();
     let mut c = Circuit::new();
     let mut digests: Vec<Vec<Lin>> = vec![Vec::new(); n]; // byte-major, deepest first
 
     for i in (0..n).rev() {
-        let len = node_lens[i];
-        let nb: Vec<Lin> = (0..len * 8).map(|_| c.input()).collect();
-        let scan = scan_branch(&mut c, &nb, payload_starts[i], len - payload_starts[i]);
         let child: Vec<Vec<Lin>> = if i + 1 == n {
             const_bytes(leaf_hash)
         } else {
-            (0..32)
-                .map(|b| (0..8).map(|j| digests[i + 1][8 * b + j].clone()).collect())
-                .collect()
+            regroup(&digests[i + 1])
         };
-        let msg = wire_child_message(&mut c, &nb, &scan, payload_starts[i], len, nibbles[i], &child);
-        let raw = keccak256_full(&mut c, &msg, len);
+        let raw = match &plans[i] {
+            NodeBuild::Branch { len, payload_start, nibble } => {
+                let nb: Vec<Lin> = (0..len * 8).map(|_| c.input()).collect();
+                let scan = scan_branch(&mut c, &nb, *payload_start, len - payload_start);
+                let msg =
+                    wire_child_message(&mut c, &nb, &scan, *payload_start, *len, *nibble, &child);
+                keccak256_full(&mut c, &msg, *len)
+            }
+            NodeBuild::Ext { prefix, child_off, len } => {
+                let mut msg: Vec<Lin> = Vec::with_capacity(len * 8);
+                for q in 0..*len {
+                    if q < *child_off {
+                        let byte = prefix[q];
+                        msg.extend((0..8).map(|j| {
+                            if (byte >> j) & 1 == 1 { Circuit::one() } else { Circuit::zero() }
+                        }));
+                    } else {
+                        let b = q - child_off;
+                        msg.extend((0..8).map(|j| child[b][j].clone()));
+                    }
+                }
+                keccak256_full(&mut c, &msg, *len)
+            }
+        };
         digests[i] = byte_major(&raw);
     }
 
-    // Root digest → 256-aligned 2-word region for the folded binding.
     while c.width() % 256 != 0 {
         c.and(&Circuit::one(), &Circuit::one());
     }
@@ -88,23 +169,21 @@ pub fn build_branch_chain(
     let one = Circuit::one();
     let digest: Vec<Lin> = digests[0].iter().map(|l| c.and(l, &one)).collect();
 
-    BranchChain {
-        circuit: c,
-        digest,
-        digest_word0,
-        node_lens: node_lens.to_vec(),
-    }
+    BranchChain { circuit: c, digest, digest_word0, descs: descs.to_vec() }
 }
 
 impl BranchChain {
-    /// The witness (node bytes, deepest-first, matching input allocation order).
+    /// The witness: branch node bytes only (extensions have no inputs),
+    /// deepest-first, matching input allocation order.
     pub fn witness_bits(&self, nodes: &[&[u8]]) -> Vec<bool> {
-        let n = self.node_lens.len();
+        let n = self.descs.len();
         let mut v = Vec::new();
         for i in (0..n).rev() {
-            for &byte in nodes[i] {
-                for j in 0..8 {
-                    v.push((byte >> j) & 1 == 1);
+            if matches!(self.descs[i], NodeDesc::Branch { .. }) {
+                for &byte in nodes[i] {
+                    for j in 0..8 {
+                        v.push((byte >> j) & 1 == 1);
+                    }
                 }
             }
         }
@@ -158,26 +237,38 @@ pub struct RlpProof {
     pub pcs_open: BatchOpeningProofLigerito,
     pub digest_word0: usize,
     pub m: usize,
-    pub node_lens: Vec<usize>,
-    pub payload_starts: Vec<usize>,
+    /// Public per-node structure (no byte values) the verifier rebuilds from.
+    pub descs: Vec<NodeDesc>,
 }
 
-/// Public structure of an all-branch path, derived from the (public) key.
-fn structure(hashed: &[&[u8]], key: &[u8; 32]) -> Result<(Vec<usize>, Vec<usize>, Vec<usize>, usize)> {
+/// Public structural descriptors of a path (branches + extensions), and the total
+/// nibble depth consumed. Derived by the prover from the real nodes.
+fn descs(hashed: &[&[u8]], key: &[u8; 32]) -> Result<(Vec<NodeDesc>, usize)> {
     let nibbles = bytes_to_nibbles(key);
-    let mut lens = Vec::new();
-    let mut starts = Vec::new();
-    let mut nibs = Vec::new();
+    let mut out = Vec::with_capacity(hashed.len());
+    let mut depth = 0usize;
     for (i, &node) in hashed.iter().enumerate() {
         let items = rlp::decode(node)?.into_list()?;
-        if items.len() != 17 {
-            return Err(MptError::Unsupported(i, "v1 handles all-branch paths".into()));
+        match items.len() {
+            17 => {
+                out.push(NodeDesc::Branch { len: node.len(), payload_start: branch_payload_start(node) });
+                depth += 1;
+            }
+            2 => {
+                let (path, is_leaf) = crate::nibbles::decode_compact(items[0].as_bytes()?);
+                if is_leaf {
+                    return Err(MptError::Unsupported(depth, "leaf among hashed nodes".into()));
+                }
+                if depth + path.len() > nibbles.len() || nibbles[depth..depth + path.len()] != path[..] {
+                    return Err(MptError::NotIncluded(depth));
+                }
+                out.push(NodeDesc::Ext { plen: path.len() });
+                depth += path.len();
+            }
+            other => return Err(MptError::BadNode(other, i)),
         }
-        lens.push(node.len());
-        starts.push(branch_payload_start(node));
-        nibs.push(nibbles[i] as usize);
     }
-    Ok((lens, starts, nibs, hashed.len()))
+    Ok((out, depth))
 }
 
 /// Prove `slot -> value` under `storage_root` with the node bytes private.
@@ -193,13 +284,13 @@ pub fn prove_storage_rlp(
     }
     let key = keccak256(slot);
     let trie_value = rlp::encode_bytes(account::minimal(value));
-    let (node_lens, payload_starts, nibbles, depth) = structure(hashed, &key)?;
+    let (node_descs, depth) = descs(hashed, &key)?;
     let leaf_hash = keccak256(&native_leaf(&key, depth, &trie_value));
 
-    let chain = build_branch_chain(&node_lens, &payload_starts, &nibbles, &leaf_hash);
+    let chain = build_chain(&node_descs, &key, &leaf_hash);
     let low = chain.circuit.build_min_m(22);
     let z = {
-        // witness = node bytes replicated across blocks (via Circuit::witness).
+        // witness = branch node bytes replicated across blocks (via Circuit::witness).
         let inputs = chain.witness_bits(hashed);
         chain.circuit.witness(&inputs, &low)
     };
@@ -249,8 +340,7 @@ pub fn prove_storage_rlp(
         pcs_open,
         digest_word0: w0,
         m: params.m,
-        node_lens,
-        payload_starts,
+        descs: node_descs,
     })
 }
 
@@ -264,11 +354,10 @@ pub fn verify_storage_rlp(
 ) -> std::result::Result<(), RlpError> {
     let key = keccak256(slot);
     let trie_value = rlp::encode_bytes(account::minimal(value));
-    let depth = proof.node_lens.len();
+    let (_plans, depth) = build_plans(&proof.descs, &key);
     let leaf_hash = keccak256(&native_leaf(&key, depth, &trie_value));
-    let nibbles: Vec<usize> = bytes_to_nibbles(&key)[..depth].iter().map(|&x| x as usize).collect();
 
-    let chain = build_branch_chain(&proof.node_lens, &proof.payload_starts, &nibbles, &leaf_hash);
+    let chain = build_chain(&proof.descs, &key, &leaf_hash);
     let low = chain.circuit.build_min_m(22);
     if low.m != proof.m || chain.digest_word0 != proof.digest_word0 {
         return Err(RlpError::Shape("circuit shape mismatch".into()));
@@ -350,10 +439,10 @@ mod tests {
         assert!(hashed.len() >= 2);
         let key = keccak256(&slot);
         let trie_value = rlp::encode_bytes(account::minimal(&value));
-        let (lens, starts, nibs, depth) = structure(&hashed, &key).unwrap();
+        let (node_descs, depth) = descs(&hashed, &key).unwrap();
         let leaf_hash = keccak256(&native_leaf(&key, depth, &trie_value));
 
-        let chain = build_branch_chain(&lens, &starts, &nibs, &leaf_hash);
+        let chain = build_chain(&node_descs, &key, &leaf_hash);
         let low = chain.circuit.build();
         let val = chain.circuit.eval(&chain.witness_bits(&hashed), low.k);
         for i in 0..32 {
@@ -387,5 +476,39 @@ mod tests {
         bad_slot[0] ^= 1;
         assert!(verify_storage_rlp(&proof, &root, &bad_slot, &value).is_err(), "wrong slot");
         eprintln!("in-circuit-RLP prove/verify OK: {} branches (private bytes)", hashed.len());
+    }
+
+    #[test]
+    fn incircuit_rlp_extension_path() {
+        // Two keys sharing a leading byte ⇒ the root is an extension node.
+        let mut trie = EthTrie::new(Arc::new(MemoryDB::new(true)));
+        let mut by_prefix: std::collections::HashMap<u8, [u8; 32]> = std::collections::HashMap::new();
+        let mut pair = None;
+        for s in 0u32..4000 {
+            let mut slot = [0u8; 32];
+            slot[28..32].copy_from_slice(&s.to_be_bytes());
+            if let Some(prev) = by_prefix.insert(keccak256(&slot)[0], slot) {
+                pair = Some((prev, slot));
+                break;
+            }
+        }
+        let (slot_a, slot_b) = pair.expect("shared-prefix pair");
+        let val_a = [0xA1u8; 32];
+        trie.insert(&keccak256(&slot_a), &rlp::encode_bytes(&val_a)).unwrap();
+        trie.insert(&keccak256(&slot_b), &rlp::encode_bytes(&[0xB2u8; 32])).unwrap();
+        let root = trie.root_hash().unwrap().0;
+
+        let full = trie.get_proof(&keccak256(&slot_a)).unwrap();
+        let hashed: Vec<&[u8]> = full[..full.len() - 1].iter().map(|v| v.as_slice()).collect();
+        // Confirm the path really contains an extension node.
+        let (node_descs, _) = descs(&hashed, &keccak256(&slot_a)).unwrap();
+        assert!(node_descs.iter().any(|d| matches!(d, NodeDesc::Ext { .. })), "want an extension");
+
+        let proof = prove_storage_rlp(&root, &slot_a, &val_a, &hashed).expect("prove");
+        verify_storage_rlp(&proof, &root, &slot_a, &val_a).expect("verify");
+        let mut bad = val_a;
+        bad[0] ^= 1;
+        assert!(verify_storage_rlp(&proof, &root, &slot_a, &bad).is_err(), "wrong value");
+        eprintln!("in-circuit-RLP prove/verify OK through an extension node ({} nodes)", hashed.len());
     }
 }
