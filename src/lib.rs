@@ -1,5 +1,9 @@
 //! # flock-eth-proofs
 //!
+//! See **`ARCHITECTURE.md`** for the full circuit stack, usage, and the design
+//! decisions taken building on Flock; `cargo run --release --example end_to_end`
+//! proves one storage slot through both prover paths.
+//!
 //! Native Ethereum **Merkle–Patricia Trie (MPT)** state / storage proof
 //! verification — the reference *specification* that will later be compiled into
 //! [Flock](https://github.com/succinctlabs/flock) batch-hash circuits.
