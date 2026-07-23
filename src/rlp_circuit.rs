@@ -269,6 +269,41 @@ pub fn wire_inlined_leaf_message(
     msg
 }
 
+/// Add a small constant `k` to an LSB-first bit-vector, returning `out_width` bits.
+fn add_const(c: &mut Circuit, bits: &[Lin], k: usize, out_width: usize) -> Vec<Lin> {
+    let mut out = Vec::with_capacity(out_width);
+    let mut carry = Circuit::zero();
+    for i in 0..out_width {
+        let bi = if i < bits.len() { bits[i].clone() } else { Circuit::zero() };
+        let bc = c.xor(&bi, &carry);
+        if (k >> i) & 1 == 1 {
+            out.push(c.not(&bc)); // sum = bi ⊕ carry ⊕ 1
+            let bac = c.and(&bi, &carry);
+            carry = c.xor(&bc, &bac); // carry = bi ∨ carry
+        } else {
+            out.push(bc); // sum = bi ⊕ carry
+            carry = c.and(&bi, &carry); // carry = bi ∧ carry
+        }
+    }
+    out
+}
+
+/// Parse a node's total byte length **in-circuit** from its long-form list header
+/// (`0xf8`/`0xf9`, i.e. `payload_start ∈ {2,3}`): `L = payload_start + big-endian
+/// length bytes`. This lets the node be hashed by [`crate::keccak_circuit::keccak256_var`]
+/// without the length ever being public. Returns 18 LSB-first bits.
+pub fn parse_node_len(c: &mut Circuit, nb: &[Lin], payload_start: usize) -> Vec<Lin> {
+    let lol = payload_start - 1; // length-of-length bytes (1 or 2)
+    // payload length, LSB-first: the LSB byte is the last header length byte.
+    let plen_bits: Vec<Lin> = (0..8 * lol)
+        .map(|t| {
+            let pos = payload_start - 1 - t / 8;
+            nb[8 * pos + (t % 8)].clone()
+        })
+        .collect();
+    add_const(c, &plen_bits, payload_start, 8 * lol + 2)
+}
+
 /// Payload byte offset of a branch node's items (skip the outer list header).
 pub fn branch_payload_start(node: &[u8]) -> usize {
     match node[0] {

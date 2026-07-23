@@ -27,12 +27,19 @@ use crate::circuit::{Circuit, Lin};
 use crate::error::{MptError, Result};
 use crate::flock_bind::{FoldProof, fold_claim, fold_claim_point, fold_prove, fold_verify, root_weights};
 use crate::keccak256;
-use crate::keccak_circuit::keccak256_full;
+use crate::keccak_circuit::{keccak256_full, keccak256_var};
 use crate::nibbles::bytes_to_nibbles;
 use crate::rlp;
 use crate::rlp_circuit::{
-    branch_payload_start, const_bytes, scan_branch, wire_child_message, wire_inlined_leaf_message,
+    branch_payload_start, const_bytes, parse_node_len, scan_branch, wire_child_message,
+    wire_inlined_leaf_message,
 };
+
+/// Fixed buffer every scanned (branch) node is hashed in, so its byte length is
+/// never revealed — the R1CS shape is the same for a 67-byte and a 532-byte
+/// branch. 4 Keccak blocks (544 bytes) covers storage branches (≤ 532 bytes).
+pub const MAXNODE: usize = 544;
+const MAXBLOCKS: usize = MAXNODE / 136;
 use crate::storage_circuit::native_leaf;
 
 /// Byte-major reorder of keccak output wires (lane `(b/8)*64+8*(b%8)+bit` →
@@ -48,11 +55,13 @@ fn byte_major(raw: &[Lin]) -> Vec<Lin> {
 /// verifier rebuilds the exact circuit from these + the public key.
 #[derive(Clone, Debug)]
 pub enum NodeDesc {
-    /// A 17-item branch: bytes are private witness, routing is scanned in-circuit.
-    Branch { len: usize, payload_start: usize },
+    /// A 17-item branch: bytes are private witness, hashed in a fixed [`MAXNODE`]
+    /// buffer so the byte length is hidden; only `payload_start` (a 1-bit header
+    /// class) is public. Routing is scanned in-circuit.
+    Branch { payload_start: usize },
     /// A branch whose on-path item is an **inlined leaf** (the deepest node): the
     /// leaf (public) is pinned in-place; siblings stay private witness.
-    BranchLeaf { len: usize, payload_start: usize },
+    BranchLeaf { payload_start: usize },
     /// A 2-item extension consuming `plen` key nibbles: fully public (its compact
     /// path is a function of the key), so built from constants + a wired child.
     Ext { plen: usize },
@@ -95,8 +104,8 @@ fn ext_prefix(key: &[u8; 32], depth: usize, plen: usize) -> (Vec<u8>, usize, usi
 
 /// Per-node build recipe resolved from a [`NodeDesc`] + key.
 enum NodeBuild {
-    Branch { len: usize, payload_start: usize, nibble: usize },
-    BranchLeaf { len: usize, payload_start: usize, nibble: usize },
+    Branch { payload_start: usize, nibble: usize },
+    BranchLeaf { payload_start: usize, nibble: usize },
     Ext { prefix: Vec<u8>, child_off: usize, len: usize },
 }
 
@@ -107,12 +116,12 @@ fn build_plans(descs: &[NodeDesc], key: &[u8; 32]) -> (Vec<NodeBuild>, usize) {
     let mut plans = Vec::with_capacity(descs.len());
     for d in descs {
         match *d {
-            NodeDesc::Branch { len, payload_start } => {
-                plans.push(NodeBuild::Branch { len, payload_start, nibble: nibbles[depth] as usize });
+            NodeDesc::Branch { payload_start } => {
+                plans.push(NodeBuild::Branch { payload_start, nibble: nibbles[depth] as usize });
                 depth += 1;
             }
-            NodeDesc::BranchLeaf { len, payload_start } => {
-                plans.push(NodeBuild::BranchLeaf { len, payload_start, nibble: nibbles[depth] as usize });
+            NodeDesc::BranchLeaf { payload_start } => {
+                plans.push(NodeBuild::BranchLeaf { payload_start, nibble: nibbles[depth] as usize });
                 depth += 1;
             }
             NodeDesc::Ext { plen } => {
@@ -157,24 +166,27 @@ fn build_chain(descs: &[NodeDesc], key: &[u8; 32], leaf: &Leaf) -> BranchChain {
             regroup(&digests[i + 1])
         };
         let raw = match &plans[i] {
-            NodeBuild::Branch { len, payload_start, nibble } => {
-                let nb: Vec<Lin> = (0..len * 8).map(|_| c.input()).collect();
-                let scan = scan_branch(&mut c, &nb, *payload_start, len - payload_start);
+            NodeBuild::Branch { payload_start, nibble } => {
+                // Fixed MAXNODE buffer + in-circuit length ⇒ size hidden.
+                let nb: Vec<Lin> = (0..MAXNODE * 8).map(|_| c.input()).collect();
+                let len_bits = parse_node_len(&mut c, &nb, *payload_start);
+                let scan = scan_branch(&mut c, &nb, *payload_start, MAXNODE - payload_start);
                 let msg =
-                    wire_child_message(&mut c, &nb, &scan, *payload_start, *len, *nibble, &child);
-                keccak256_full(&mut c, &msg, *len)
+                    wire_child_message(&mut c, &nb, &scan, *payload_start, MAXNODE, *nibble, &child);
+                keccak256_var(&mut c, &msg, &len_bits, MAXBLOCKS)
             }
-            NodeBuild::BranchLeaf { len, payload_start, nibble } => {
+            NodeBuild::BranchLeaf { payload_start, nibble } => {
                 let leaf_bytes = match leaf {
                     Leaf::Inlined(b) => b.as_slice(),
                     Leaf::Hashed(_) => unreachable!("BranchLeaf requires an inlined leaf"),
                 };
-                let nb: Vec<Lin> = (0..len * 8).map(|_| c.input()).collect();
-                let scan = scan_branch(&mut c, &nb, *payload_start, len - payload_start);
+                let nb: Vec<Lin> = (0..MAXNODE * 8).map(|_| c.input()).collect();
+                let len_bits = parse_node_len(&mut c, &nb, *payload_start);
+                let scan = scan_branch(&mut c, &nb, *payload_start, MAXNODE - payload_start);
                 let msg = wire_inlined_leaf_message(
-                    &mut c, &nb, &scan, *payload_start, *len, *nibble, leaf_bytes,
+                    &mut c, &nb, &scan, *payload_start, MAXNODE, *nibble, leaf_bytes,
                 );
-                keccak256_full(&mut c, &msg, *len)
+                keccak256_var(&mut c, &msg, &len_bits, MAXBLOCKS)
             }
             NodeBuild::Ext { prefix, child_off, len } => {
                 let mut msg: Vec<Lin> = Vec::with_capacity(len * 8);
@@ -213,7 +225,9 @@ impl BranchChain {
         let mut v = Vec::new();
         for i in (0..n).rev() {
             if matches!(self.descs[i], NodeDesc::Branch { .. } | NodeDesc::BranchLeaf { .. }) {
-                for &byte in nodes[i] {
+                // Real node bytes, zero-padded to the fixed MAXNODE buffer.
+                for q in 0..MAXNODE {
+                    let byte = nodes[i].get(q).copied().unwrap_or(0);
                     for j in 0..8 {
                         v.push((byte >> j) & 1 == 1);
                     }
@@ -289,11 +303,14 @@ fn descs(hashed: &[&[u8]], key: &[u8; 32]) -> Result<(Vec<NodeDesc>, usize)> {
                 if inlined_leaf && !last {
                     return Err(MptError::Unsupported(depth, "inlined non-terminal child".into()));
                 }
+                if node.len() > MAXNODE {
+                    return Err(MptError::Unsupported(depth, "branch exceeds MAXNODE buffer".into()));
+                }
                 let ps = branch_payload_start(node);
                 out.push(if inlined_leaf {
-                    NodeDesc::BranchLeaf { len: node.len(), payload_start: ps }
+                    NodeDesc::BranchLeaf { payload_start: ps }
                 } else {
-                    NodeDesc::Branch { len: node.len(), payload_start: ps }
+                    NodeDesc::Branch { payload_start: ps }
                 });
                 depth += 1;
             }

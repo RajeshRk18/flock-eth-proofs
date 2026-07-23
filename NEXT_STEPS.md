@@ -41,17 +41,32 @@ account are all rejected (`tests/flock_inclusion.rs`).
   mainnet WETH storage slot (6 branches, bytes private) + synthetic extension /
   inlined-leaf paths; wrong root / value / slot rejected.
 
+### Size-hiding (`flock_rlp`)
+
+Each scanned (branch) node is hashed in a **fixed `MAXNODE` = 544-byte buffer**
+via **variable-length in-circuit Keccak** (`keccak_circuit::keccak256_var`), and
+its byte length is **parsed in-circuit** from the list header
+(`rlp_circuit::parse_node_len`) — so the length is a witness, never carried. The
+R1CS shape is now identical for a 67-byte and a 532-byte branch; the descriptor
+(`NodeDesc::Branch`) holds only `payload_start` (a 1-bit `0xf8`/`0xf9` header
+class). Validated: `keccak256_var` matches the reference for lengths 1..543
+(block boundaries included); the real WETH path (mixed 532/211-byte branches) and
+all synthetic paths prove through the uniform buffer.
+
 ## Honest limitations (NOT soundness compromises)
 
 * **Inclusion only.** Proving a slot is *absent* (exclusion) is out of scope; the
   native `mpt::verify_proof` still handles exclusion.
-* **Node *sizes* are public even in `flock_rlp`.** The R1CS shape depends on node
-  lengths, so the structure (depth, sizes) leaks; the *contents* (sibling hashes)
-  are hidden. Full size-hiding would require padding every node/path to a fixed
-  maximum — a separate cost trade-off, not a soundness issue.
-* **Long-form RLP prefixes** (`0xb8+`/`0xf8+`) are not handled by the in-circuit
-  scanner; they never occur as branch children (≤ 32 bytes). `flock_rlp` v1 also
-  handles branch/extension paths (an inlined non-terminal child is rejected).
+* **Depth + node *kinds* still public** in `flock_rlp` (byte *lengths* are now
+  hidden). Hiding depth needs padding the path to a fixed max slot count with
+  active/inactive MUXing — the remaining privacy step.
+* **`MAXNODE` (544 B, 4 Keccak blocks) is a fixed global**, so every branch costs
+  4 blocks (size-hiding's price); it covers storage branches (≤ 532 B). Extension
+  nodes are public by nature (their bytes are a function of the key), so their
+  size isn't hidden.
+* **Long-form RLP prefixes**: handled where they occur — the node *header*
+  (`0xf8`/`0xf9`) is parsed in-circuit. They never occur as branch *children*
+  (≤ 32 bytes → short form).
 * **Unsupported shapes are rejected, never mis-accepted.**
 
 Foundational steps: 0 (only-ANDs circuit builder), 1 (keccak-f[1600]),

@@ -193,6 +193,107 @@ pub fn keccak256_full(c: &mut Circuit, msg_bits: &[Lin], n_bytes: usize) -> Vec<
     state[0..256].to_vec()
 }
 
+/// `1` iff the unsigned value of `bits` (LSB-first) is `>= t` — a borrow-subtract
+/// comparator (no final borrow ⇒ `>=`). `t` must fit in `bits.len()` bits.
+fn ge_const(c: &mut Circuit, bits: &[Lin], t: usize) -> Lin {
+    let mut borrow = Circuit::zero();
+    for (i, v) in bits.iter().enumerate() {
+        let ti = (t >> i) & 1 == 1;
+        let nv = c.not(v);
+        // borrow_out = (¬v ∧ (ti ∨ borrow)) ∨ (ti ∧ borrow)
+        let ti_or_b = if ti { Circuit::one() } else { borrow.clone() };
+        let a = c.and(&nv, &ti_or_b);
+        let ti_and_b = if ti { borrow.clone() } else { Circuit::zero() };
+        let ab = c.and(&a, &ti_and_b);
+        borrow = c.xor(&c.xor(&a, &ti_and_b), &ab); // a ∨ ti_and_b
+    }
+    c.not(&borrow)
+}
+
+/// In-circuit `keccak256` of a message whose **length is a witness** (`len_bits`,
+/// LSB-first), laid out in a fixed `maxblocks * 136`-byte buffer. This is what
+/// lets a node be hashed without revealing its byte length: the buffer (and hence
+/// the R1CS shape) is a fixed size; only the real prefix is absorbed.
+///
+/// The pad10*1 rule is applied at the witness position `L`: `0x01` at byte `L`,
+/// `0x80` at the last byte of the block containing `L` (they combine to `0x81` if
+/// `L` is that byte). Every block is permuted (fixed shape) and its squeeze
+/// snapshotted; the digest is the snapshot after block `floor(L/136)`.
+pub fn keccak256_var(
+    c: &mut Circuit,
+    msg_bits: &[Lin],
+    len_bits: &[Lin],
+    maxblocks: usize,
+) -> Vec<Lin> {
+    let maxbytes = maxblocks * 136;
+    assert_eq!(msg_bits.len(), maxbytes * 8);
+
+    // One-hot selector of the last block, `floor(L/136)`.
+    let ge: Vec<Lin> = (1..maxblocks).map(|b| ge_const(c, len_bits, 136 * b)).collect();
+    let blk_sel: Vec<Lin> = (0..maxblocks)
+        .map(|b| {
+            if maxblocks == 1 {
+                Circuit::one()
+            } else if b == 0 {
+                c.not(&ge[0])
+            } else if b == maxblocks - 1 {
+                ge[b - 1].clone()
+            } else {
+                let nge = c.not(&ge[b]);
+                c.and(&ge[b - 1], &nge)
+            }
+        })
+        .collect();
+
+    // Per-byte flags: is_msg[gb] = L > gb; is_pad_start[gb] = (L == gb).
+    let is_msg: Vec<Lin> = (0..maxbytes).map(|gb| ge_const(c, len_bits, gb + 1)).collect();
+    let is_pad_start: Vec<Lin> = (0..maxbytes)
+        .map(|gb| {
+            let prev = if gb == 0 { Circuit::one() } else { is_msg[gb - 1].clone() };
+            let ncur = c.not(&is_msg[gb]);
+            c.and(&prev, &ncur)
+        })
+        .collect();
+
+    let mut state = vec![Circuit::zero(); 1600];
+    let mut squeezes: Vec<Vec<Lin>> = Vec::with_capacity(maxblocks);
+    for blk in 0..maxblocks {
+        for i in 0..136 {
+            let gb = blk * 136 + i;
+            let lane = i / 8;
+            for j in 0..8 {
+                let z = 8 * (i % 8) + j;
+                // absorbed bit = (is_msg ∧ msg) ⊕ (is_pad_start, j==0) ⊕ (is_pad_end, j==7)
+                let mut bit = c.and(&is_msg[gb], &msg_bits[gb * 8 + j]);
+                if j == 0 {
+                    bit = c.xor(&bit, &is_pad_start[gb]);
+                }
+                if j == 7 && (gb + 1) % 136 == 0 {
+                    let b = (gb + 1) / 136 - 1; // this block's last byte
+                    bit = c.xor(&bit, &blk_sel[b]); // 0x80 only if b is the last block
+                }
+                let idx = lane * 64 + z;
+                let cur = state[idx].clone();
+                state[idx] = c.xor(&cur, &bit);
+            }
+        }
+        state = keccak_f(c, &state);
+        squeezes.push(state[0..256].to_vec());
+    }
+
+    // Digest = squeeze after the selected (last) block.
+    (0..256)
+        .map(|i| {
+            let mut acc = Circuit::zero();
+            for b in 0..maxblocks {
+                let t = c.and(&blk_sel[b], &squeezes[b][i]);
+                acc = c.xor(&acc, &t);
+            }
+            acc
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -282,6 +383,44 @@ mod tests {
         }
         let z = c.witness(&in_bits, &low);
         assert!(low.r1cs.satisfies(&z), "keccak256 sponge R1CS satisfied");
+    }
+
+    #[test]
+    fn keccak256_var_matches_reference() {
+        // Variable (witness) length within a fixed 4-block (544-byte) buffer.
+        let maxblocks = 4usize;
+        let maxbytes = maxblocks * 136;
+        for len in [1usize, 67, 135, 136, 137, 200, 271, 272, 408, 532, 543] {
+            let msg: Vec<u8> = (0..len).map(|i| (i * 31 + 7) as u8).collect();
+            let mut c = Circuit::new();
+            let msg_wires: Vec<Lin> = (0..maxbytes * 8).map(|_| c.input()).collect();
+            let len_wires: Vec<Lin> = (0..11).map(|_| c.input()).collect();
+            let out = keccak256_var(&mut c, &msg_wires, &len_wires, maxblocks);
+
+            let low = c.build();
+            let mut in_bits = vec![false; maxbytes * 8 + 11];
+            for (i, &b) in msg.iter().enumerate() {
+                for j in 0..8 {
+                    in_bits[i * 8 + j] = (b >> j) & 1 == 1;
+                }
+            }
+            for t in 0..11 {
+                in_bits[maxbytes * 8 + t] = (len >> t) & 1 == 1;
+            }
+            let val = c.eval(&in_bits, low.k);
+            let expected = keccak256(&msg);
+            for i in 0..32 {
+                for j in 0..8 {
+                    let oi = (i / 8) * 64 + 8 * (i % 8) + j;
+                    assert_eq!(
+                        Circuit::read(&out[oi], &val),
+                        (expected[i] >> j) & 1 == 1,
+                        "len {len} digest byte {i} bit {j}"
+                    );
+                }
+            }
+            assert!(low.r1cs.satisfies(&c.witness(&in_bits, &low)), "len {len} satisfies");
+        }
     }
 
     #[test]
