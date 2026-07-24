@@ -1,13 +1,6 @@
-# flock-eth-proofs — Architecture, Circuits, and Design Decisions
+# flock-eth-proofs 
 
-A single **Flock** proof that, from a public statement, attests an Ethereum
-Merkle–Patricia-Trie (MPT) **inclusion** — a storage slot's value, or an
-account's fields — with the Keccak hashing *and* the trie linking enforced
-in-circuit, nothing soundness-critical done natively.
-
-This document explains, bottom-up, every circuit we built, how to use them, and —
-most importantly — **why** each decision was made given the constraints Flock
-imposes. It is the consolidated reference for the whole crate.
+Circuits for attesting an Merkle Patricia Tree inclusion whether a storage slot's value or an account's fields implemented on flock.
 
 ---
 
@@ -20,8 +13,6 @@ For **accounts**: given `(state_root, address, account)`, prove the state trie
 maps `keccak256(address)` to `rlp(account)` where
 `account = [nonce, balance, storageRoot, codeHash]`.
 
-Both are the same underlying statement — *MPT inclusion of a `keccak`-derived key*
-— so one generic core handles both.
 
 There are **two prover paths**, both sound, trading privacy for cost:
 
@@ -36,7 +27,7 @@ There are **two prover paths**, both sound, trading privacy for cost:
 
 ---
 
-## 2. The Flock substrate (what we build on)
+## 2. A bit about Flock
 
 Flock is a hash-based, post-quantum SNARK that proves **batched R1CS over GF(2)**
 with a zerocheck + lincheck PIOP and a multilinear polynomial commitment
@@ -144,15 +135,13 @@ Two decisions here are load-bearing:
 ### 3.3 `flock_bind.rs` — binding public values (the glue)
 
 Because `C = I` forbids `computed_digest == public_root` as a constraint, the
-top-level equality must go through the PCS opening. We adopt the five techniques
-from the (audited) `flock-xmss` glue, in the order they run:
+top-level equality must go through the PCS opening. I adopted some techniques
 
-1. **`prove_fast_core`** — run commit → zerocheck → lincheck and *stop before the
-   opening*, yielding the base `ab`/`c` claims and the packed witness. One opening
+- **`prove_fast_core`** — run commit → zerocheck → lincheck and *stop before the
+   opening*, yielding the base `ab`/`c` claims and the packed witness which got me to one opening
    for everything.
-2. **Ligerito backend** — succinct multilinear PCS (needs `m ≥ 22`,
-   `log_batch_size = 6`).
-3. **Fold the digest region to one scalar.** The 256-bit root digest occupies
+
+- **Fold the digest region to one scalar.** The 256-bit root digest occupies
    exactly **two aligned packed words** `G0, G1` (the circuit pads the digest to a
    256-bit boundary, `digest_word0 = width/128`). A `PackedDirectClaim` asserts
    `ẑ_packed(point) == value`; a Boolean `point` selects one word. Two words = two
@@ -162,12 +151,7 @@ from the (audited) `flock-xmss` glue, in the order they run:
    discharged by a 1-round sumcheck whose single output binds to the witness via
    **one** `PackedDirectClaim`. (Schwartz–Zippel over `F₂¹²⁸` — the same idea as an
    RLC; see §5.) So the *pair* of word-openings collapses to a single opening.
-5. **`absorb_statement`** — observe the public statement `(root, key, value)` into
-   the Fiat–Shamir transcript *before* any challenge, so a different statement is a
-   different transcript and can't be replayed.
 
-The net effect: the whole proof — base R1CS *and* the "root digest == storage_root"
-binding — is **one Ligerito opening**.
 
 ### 3.4 `storage_circuit.rs` — native-RLP MPT inclusion
 
@@ -331,8 +315,6 @@ fixed byte positions remove the need.
 
 ## 6. Soundness
 
-The single load-bearing fact is **collision resistance of Keccak-256 + the root
-binding**:
 
 1. The fold binds the in-circuit **root digest** to the public `storage_root`.
 2. So `keccak(reconstructed_root) == storage_root` ⇒ (by CR) the reconstructed
@@ -370,7 +352,6 @@ an acceptable trade for building the MPT glue ourselves.
 
 ## 8. Limitations & roadmap
 
-Documented in `NEXT_STEPS.md`. Not soundness compromises:
 
 - **Inclusion only.** Exclusion (prove a slot is 0 / absent) is out of scope for
   the circuits; native `mpt::verify_proof` handles it. Exclusion needs a terminal

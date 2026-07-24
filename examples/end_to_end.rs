@@ -18,7 +18,7 @@ use flock_eth_proofs::rlp;
 
 fn main() {
     // --- Build a storage trie with many entries, pick the deepest slot whose
-    //     path is entirely branch nodes (what the in-circuit-RLP v1 handles). ---
+    //     path is entirely branch nodes (what the in-circuit-RLP handles). ---
     let mut trie = EthTrie::new(Arc::new(MemoryDB::new(true)));
     let mut entries = Vec::new();
     for s in 0u32..600 {

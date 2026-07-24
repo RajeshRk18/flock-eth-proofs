@@ -1,100 +1,119 @@
 # flock-eth-proofs
 
-Prove **Ethereum state & storage proofs** with [Flock](../flock) — a
-post-quantum, hash-based SNARK that is fastest when a computation is *dominated
-by batched calls to one standard hash*.
+Prove **Ethereum storage & account proofs** with [Flock](../flock) — a
+post-quantum, hash-based SNARK that is fastest when a computation is *dominated by
+batched calls to one standard hash*.
 
-Verifying an `eth_getProof` response is exactly that: a Merkle–Patricia path
-where every parent→child edge is `keccak256(rlp(node)) == hash-in-parent`.
-Keccak-256 is Flock's native circuit, and the parent→child links are Flock's
-existing **Merkle-path glue**. So an Ethereum light-client / bridge that proves
-state with Flock is **post-quantum** (it relies only on Keccak + Flock's
-SHA-256 + proximity gaps), unlike today's pairing-based or Verkle approaches —
-and notably Ethereum is itself moving *off* (quantum-vulnerable) Verkle toward a
-binary hash tree, which is an even cleaner fit.
+Verifying an `eth_getProof` response is exactly that: a Merkle–Patricia-Trie (MPT)
+path where every parent→child edge is `keccak256(rlp(node)) == hash-stored-in-parent`.
+This crate builds that whole check as a Flock circuit — the Keccak hashing **and**
+the trie linking, routing, and value binding are enforced in-circuit, bound to the
+public `storage_root` in a single succinct opening. Because it rests only on
+Keccak + Flock's hash-based commitment, a bridge or light client built on it is
+**post-quantum**, unlike today's pairing-based proofs.
 
-## Status
+## What it proves
 
-**Milestone 1 — native verifier (done).** A correct, well-tested reference
-implementation of MPT account/storage proof verification — the *specification*
-the Flock circuits must reproduce. Verified against a **real mainnet
-`eth_getProof`** fixture (WETH, a 9-node account path + storage slot) in addition
-to canonical RLP/Keccak vectors and `eth_trie` round-trips.
+From a public statement, one Flock proof attests an MPT inclusion with **nothing
+soundness-critical done natively**:
 
-**Milestone 2 — Flock integration (done).** `flock-prover` is a path dependency;
-`tests/flock_prove.rs` proves+verifies a batch of Keccak-f[1600] permutations
-through Flock.
+- **storage:** `(storage_root, slot, value)` ⇒ the storage trie maps
+  `keccak256(slot)` to `rlp(value)`;
+- **account:** `(state_root, address, account)` ⇒ the state trie maps
+  `keccak256(address)` to `rlp([nonce, balance, storageRoot, codeHash])`.
 
-**Milestone 3 — Flock verifies a real proof (done).** `flock_mpt::flock_verify_account`
-and `flock_verify_storage` verify an Ethereum **state**/**storage** proof while
-*proving every Keccak-f permutation on the path through Flock*. `tests/flock_storage.rs`
-runs this against the **real mainnet WETH fixture**: the account proof (9 nodes,
-30 permutations proved) and storage proof (7 nodes, 24 permutations proved) both
-verify, recovering values that match the live RPC.
+Wrong root / value / slot / account are rejected; unsupported node shapes are
+rejected, never mis-accepted.
 
-```
-cargo test --release        # native + real-fixture + Flock-verified state/storage proof
-python3 scripts/fetch_fixture.py   # refresh the mainnet fixture (needs network)
-```
+## Two prover paths
 
-### What Flock carries vs. what is still native
+| | `flock_storage` (native-RLP) | `flock_rlp` (in-circuit-RLP) |
+|---|---|---|
+| Keccak + node linking | in-circuit | in-circuit |
+| RLP parse / nibble routing | native walk over public, hash-authenticated nodes | proven **in-circuit** (columnar scan + masked wiring) |
+| Node bytes | public | **private witness** |
+| Node byte-lengths | public | **hidden** (fixed buffer + variable-length Keccak) |
+| Cost | cheapest | ~2× |
+| Use | public Ethereum proofs | privacy-preserving coprocessor |
 
-Flock proves the soundness-critical, expensive, post-quantum-relevant part — the
-**Keccak-f permutations** of the actual node bytes — and that proof is verified.
-The *linear* wiring (the sponge's absorb/pad/squeeze, the RLP framing, and the
-parent→child / 17-ary branch routing) is currently checked natively. Moving that
-wiring in-circuit as Flock glue `G` (so the whole statement is one succinct proof)
-is the next milestone — see `mpt.rs`'s note on the `F`/`G` split.
+Both are sound: the Keccak chain + collision resistance force every node to equal
+the real trie node, so even the *native* routing runs against the real trie (the
+verifier re-derives it and trusts no prover-supplied offset).
 
-## Architecture
+## Quick start
 
-```
-eth_getProof JSON ──▶ proof.rs ──▶ bytes
-                                     │
-        ┌────────────────────────────┘
-        ▼
-   account.rs           keccak256(address) / keccak256(slot)
-   (Account decode,  ──▶ mpt.rs (generic hexary MPT walk) ──▶ value | absent
-    storage word)            │            │
-                          rlp.rs      nibbles.rs
-                       (RLP decode)  (hex-prefix path)
+```sh
+cargo run --release --example end_to_end   # proves one storage slot BOTH ways
+cargo test  --release                      # full suite, incl. the real mainnet fixture
+python3 scripts/fetch_fixture.py           # refresh the mainnet fixture (needs network)
 ```
 
-* `rlp.rs` — minimal hand-rolled RLP decoder (hand-rolled on purpose: the
-  in-circuit verifier must reproduce these byte-level framing rules).
-* `nibbles.rs` — hex-prefix (compact) path encoding for extension/leaf nodes.
-* `mpt.rs` — the generic walk: index nodes by `keccak256`, follow parent→child
-  hash links, return inclusion value or a proof of absence.
-* `account.rs` — Ethereum account `[nonce, balance, storageRoot, codeHash]`
-  and storage-word decoding on top of `mpt`.
-* `proof.rs` — `eth_getProof` JSON model + hex helpers.
+```rust
+use flock_eth_proofs::flock_storage::{prove_storage, verify_storage};
 
-Correctness is anchored two ways: canonical RLP/Keccak known-answer vectors, and
-end-to-end round-trips where the `eth_trie` crate builds the trie and emits real
-proofs that our verifier (and `eth_trie`'s own verifier) must accept.
+// full_proof = the slot's eth_getProof nodes [root, …, leaf] as &[u8] slices
+let proof = prove_storage(&storage_root, &slot, &value, &full_proof)?;
+verify_storage(&proof, &storage_root, &slot, &value)?;   // Err on a wrong statement
+```
 
-## How this maps onto Flock
+For private node bytes with hidden sizes, use
+`flock_rlp::{prove_storage_rlp, verify_storage_rlp}`; for accounts,
+`flock_storage::{prove_account, verify_account}`.
 
-| MPT verification step | Flock component |
-|---|---|
-| `keccak256(rlp(node))` for every node on the path | `F` — the batched Keccak-f[1600] circuit (already in Flock) |
-| "child hash sits at offset X in the parent node" | `G` — Merkle-path glue (sparse linear, already in Flock) |
-| which child slot to descend (the key nibble) | public direction selector (already in Merkle-path glue) |
-| RLP framing / variable node type (branch/ext/leaf) | small new **linear** layout constraints per node type |
-| `keccak256(address)` / `keccak256(slot)` key derivation | one extra Keccak instance per proof (folds into the batch) |
+## Validated on real data
 
-The only genuinely new glue vs. Flock's shipped Merkle-path argument is the
-**RLP-framing-aware, node-type-specific linear layout** (branch = 17 items,
-extension/leaf = 2 items + hex-prefix). It stays linear, so it fits Flock's `G`.
+The end-to-end tests (`tests/flock_inclusion.rs`) prove the **real mainnet WETH**
+storage slot (6 branch nodes) and account (8 nodes) through both paths, plus
+synthetic **extension-node** and **inlined-leaf** paths and the soundness
+negatives. `keccak256_var` is checked against the reference for message lengths
+1..543; the in-circuit Keccak-f against `tiny_keccak` bit-for-bit.
 
-## Roadmap
+## How it works (short version)
 
-* **M2** — express one node check as Flock's `F`+`G`; prove a single account
-  path end-to-end against `flock-prover` (added as a path dependency).
-* **M3** — batch many nodes / many proofs; benchmark proof size & prover time;
-  compare to the Flock paper's Keccak throughput.
-* **M4** — load real mainnet `eth_getProof` fixtures; storage multiproofs;
-  target the post-Verkle binary-tree layout (EIP-7864) for the cleanest glue.
+Everything is bits and `AND`/`XOR`, and Flock's shape (`C = I`) means you can't
+*assert* `x == y` — you must *build* one side to be the other. So:
+
+- each node is hashed in-circuit, and a child's hash wires are **plugged directly
+  into the parent's on-path slot** — the link holds by construction;
+- the leaf is rebuilt from the public `(slot, value)` and plugged into its parent;
+- only the **root** hash needs a real equality to `storage_root`, done via Flock's
+  opening (with a "fold" that collapses the 256-bit check to one operation);
+- routing (which slot at each node) follows the nibbles of the public key.
+
+The private path adds an in-circuit **columnar RLP scanner** (no RLC needed —
+Keccak is inline, so bytes sit at fixed positions and the on-path item is picked
+by a per-position mask), plus **variable-length Keccak** so node sizes stay hidden.
+
+**Read `ARCHITECTURE.md`** for the full, plain-language walkthrough and the design
+rationale.
+
+## Module map
+
+```
+proof.rs        eth_getProof JSON model
+rlp.rs          RLP decode + encode + item spans        │ the byte-level spec the
+nibbles.rs      hex-prefix (compact) path encode/decode  │ circuit must reproduce
+mpt.rs          native MPT walk (inclusion + exclusion)  │
+account.rs      account / storage-value decode + encode  │
+
+circuit.rs        only-ANDs boolean builder → Flock BlockR1cs
+keccak_circuit.rs keccak-f, sponge, variable-length keccak
+flock_bind.rs     bind the root digest to storage_root (fold + one opening)
+storage_circuit.rs in-circuit MPT inclusion, native-RLP routing
+rlp_circuit.rs    in-circuit RLP scan + masked child wiring
+flock_storage.rs  end-to-end prove/verify — native-RLP (storage + account)
+flock_rlp.rs      end-to-end prove/verify — in-circuit-RLP (private, size-hidden)
+flock_mpt.rs      earlier variant: native MPT + prove only the path's Keccak-f
+```
+
+## Limitations (documented in `NEXT_STEPS.md`; none are soundness holes)
+
+- **Inclusion only** — proving a slot is absent (exclusion) is handled by the
+  native `mpt::verify_proof`, not yet by the circuits.
+- **`flock_rlp` still leaks depth + node kinds** (byte *lengths* are hidden);
+  hiding depth needs fixed-max path padding.
+- **`MAXNODE` = 544 B is a fixed global** (every branch pays 4 Keccak blocks);
+  extension nodes are public by nature.
 
 ## License
 

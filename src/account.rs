@@ -14,7 +14,7 @@ use crate::rlp;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Account {
     pub nonce: u64,
-    /// Balance in wei. The total supply (~1.2e26 wei) fits comfortably in u128.
+    /// Balance in wei
     pub balance: u128,
     pub storage_root: [u8; 32],
     pub code_hash: [u8; 32],
