@@ -53,10 +53,6 @@ blocks. $m = k_{\mathrm{log}} + n_{\mathrm{log}}$.
 4. **Keccak-f is not exposed** as reusable Flock matrices (it's welded into
    Flock's internal walker). We build Keccak ourselves as R1CS constraints.
 
-That last point is the pivotal architectural fork: **we author a custom
-`BlockR1cs` and drive Flock's generic prover**, rather than using Flock's built-in
-hash gadget. Everything in §3 is the machinery for doing that soundly and cheaply.
-
 ---
 
 ## 3. The circuit stack
@@ -372,9 +368,3 @@ an acceptable trade for building the MPT glue ourselves.
   extension nodes are public by nature (their bytes are a function of the key).
 - **Long-form RLP prefixes** are handled where they occur (the node header, via
   `parse_node_len`); branch *children* are always ≤ 32 bytes → short form.
-
-Module map: `circuit`/`keccak_circuit` (substrate), `rlp`/`nibbles`/`mpt`/`account`/
-`proof` (native MPT + the byte-level spec), `flock_bind`/`storage_circuit`/
-`rlp_circuit` (the in-circuit statement), `flock_storage`/`flock_rlp` (the provers),
-`flock_mpt` (an earlier M3 variant that verifies the MPT natively and proves only
-the path's Keccak-f permutations through Flock).

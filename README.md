@@ -81,25 +81,6 @@ by a per-position mask), plus **variable-length Keccak** so node sizes stay hidd
 **Read `ARCHITECTURE.md`** for the full walkthrough and the design
 rationale.
 
-## Module map
-
-```
-proof.rs        eth_getProof JSON model
-rlp.rs          RLP decode + encode + item spans        │ the byte-level spec the
-nibbles.rs      hex-prefix (compact) path encode/decode  │ circuit must reproduce
-mpt.rs          native MPT walk (inclusion + exclusion)  │
-account.rs      account / storage-value decode + encode  │
-
-circuit.rs        only-ANDs boolean builder → Flock BlockR1cs
-keccak_circuit.rs keccak-f, sponge, variable-length keccak
-flock_bind.rs     bind the root digest to storage_root (fold + one opening)
-storage_circuit.rs in-circuit MPT inclusion, native-RLP routing
-rlp_circuit.rs    in-circuit RLP scan + masked child wiring
-flock_storage.rs  end-to-end prove/verify — native-RLP (storage + account)
-flock_rlp.rs      end-to-end prove/verify — in-circuit-RLP (private, size-hidden)
-flock_mpt.rs      earlier variant: native MPT + prove only the path's Keccak-f
-```
-
 ## Limitations
 
 - **Inclusion only** — proving a slot is absent (exclusion) is handled by the
