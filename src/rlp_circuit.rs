@@ -36,6 +36,13 @@
 //! (children are ≤ 32 bytes).
 
 use crate::circuit::{Circuit, Lin};
+use crate::keccak_circuit::ge_const;
+
+/// `a OR b`.
+fn or(c: &mut Circuit, a: &Lin, b: &Lin) -> Lin {
+    let ab = c.and(a, b);
+    c.xor(&c.xor(a, b), &ab)
+}
 
 /// Per-payload-byte scan wires. Index `p` is payload byte `p` (byte
 /// `payload_start + p` of the node).
@@ -192,10 +199,18 @@ fn select(c: &mut Circuit, vals: &[Vec<Lin>], idx_bits: &[Lin]) -> Vec<Lin> {
 
 /// Build the Keccak message for a branch node whose on-path child (item `nibble`)
 /// is wired to `child` (a 32-byte digest, byte-major, each entry 8 LSB-first bits).
-/// Non-child bytes pass through from the witness `nb` (`nb[8*q+j]` = bit `j` of
-/// node byte `q`). The child bytes are placed by the scan mask and aligned by
-/// `rem` (child-byte index `= 31 - rem`, i.e. the bitwise-NOT of `rem`'s low 5
-/// bits) — no data-dependent offset is used.
+/// Non-child bytes pass through from the witness `nb`. The child bytes are placed
+/// by the scan mask and aligned by `rem` — no data-dependent offset.
+///
+/// **Soundness (constructive).** The mask alone would silently vanish when the
+/// on-path item is not a present 32-byte hash (an empty `0x80` slot, a mislabeled
+/// node kind, or a nibble that lands in the zero-padding), leaving the child/leaf
+/// digest unwired and the value unconstrained. Two constructive requirements close
+/// that: (1) the on-path item's prefix byte is **pinned to `0xa0`**, so a non-hash
+/// prefix flips the hashed message and breaks the chain; (2) a **found-within-`L`**
+/// penalty XORs `¬found` into the first payload byte, so if the on-path prefix never
+/// appears inside the real node `[0, L)` the hash also breaks. `len_bits` is the
+/// node's real length `L` (witness), which bounds the real region.
 pub fn wire_child_message(
     c: &mut Circuit,
     nb: &[Lin],
@@ -204,9 +219,26 @@ pub fn wire_child_message(
     node_len: usize,
     nibble: usize,
     child: &[Vec<Lin>],
+    len_bits: &[Lin],
 ) -> Vec<Lin> {
     assert_eq!(child.len(), 32);
-    let mask = scan.on_path_child(c, nibble);
+    let n = scan.is_start.len();
+    let child_mask = scan.on_path_child(c, nibble);
+
+    // On-path item prefix positions, restricted to the real node [0, L); `found`
+    // is true iff such a prefix exists inside the real bytes.
+    let mut prefix_mask = Vec::with_capacity(n);
+    let mut found = Circuit::zero();
+    for p in 0..n {
+        let in_item = eq_const(c, &scan.count[p], nibble as u32 + 1);
+        let pm = c.and(&in_item, &scan.is_start[p]);
+        let within = ge_const(c, len_bits, payload_start + p + 1); // (payload_start+p) < L
+        let pm = c.and(&pm, &within);
+        found = or(c, &found, &pm);
+        prefix_mask.push(pm);
+    }
+    let not_found = c.not(&found);
+
     let mut msg = Vec::with_capacity(node_len * 8);
     for q in 0..node_len {
         if q < payload_start {
@@ -215,12 +247,23 @@ pub fn wire_child_message(
         }
         let p = q - payload_start;
         let idx_bits: Vec<Lin> = (0..5).map(|t| c.not(&scan.rem[p][t])).collect();
-        let cd_at = select(c, child, &idx_bits); // child byte at this position
+        let cd_at = select(c, child, &idx_bits);
         for j in 0..8 {
-            // msg = mask ? cd_at : witness  (constructive; no naked equality).
-            let d = c.xor(&cd_at[j], &nb[8 * q + j]);
-            let sd = c.and(&mask[p], &d);
-            msg.push(c.xor(&nb[8 * q + j], &sd));
+            let base = nb[8 * q + j].clone();
+            // child wiring: base ⊕ (child_mask ∧ (cd_at ⊕ base))
+            let d = c.xor(&cd_at[j], &base);
+            let sd = c.and(&child_mask[p], &d);
+            let mut m = c.xor(&base, &sd);
+            // pin the on-path prefix to 0xa0
+            let a0 = if (0xa0 >> j) & 1 == 1 { Circuit::one() } else { Circuit::zero() };
+            let pd = c.xor(&a0, &m);
+            let psd = c.and(&prefix_mask[p], &pd);
+            m = c.xor(&m, &psd);
+            // found-within-L penalty on the first payload byte, bit 0
+            if p == 0 && j == 0 {
+                m = c.xor(&m, &not_found);
+            }
+            msg.push(m);
         }
     }
     msg
@@ -237,6 +280,11 @@ pub fn const_bytes(bytes: &[u8; 32]) -> Vec<Vec<Lin>> {
 /// selected by `count == nibble+1` and aligned by `rem`: within an item of `L`
 /// bytes the byte index is `(L-1) - rem`, so `leaf[(L-1) - rem]` is pinned at each
 /// masked position. Non-item bytes pass through from the witness `nb`.
+///
+/// Same constructive hardening as [`wire_child_message`]: the item is restricted
+/// to the real node `[0, L)`, its **prefix is pinned to `leaf[0]`** (the rem-based
+/// alignment alone would mis-place it for a short/empty item), and a
+/// found-within-`L` penalty breaks the hash if the on-path prefix is absent.
 pub fn wire_inlined_leaf_message(
     c: &mut Circuit,
     nb: &[Lin],
@@ -245,12 +293,30 @@ pub fn wire_inlined_leaf_message(
     node_len: usize,
     nibble: usize,
     leaf: &[u8],
+    len_bits: &[Lin],
 ) -> Vec<Lin> {
     let l = leaf.len();
     // reversed[r] = leaf[(L-1) - r], padded to 64 (rem is 6 bits).
     let reversed: Vec<Vec<Lin>> = (0..64)
         .map(|r| if r < l { const_bits(leaf[l - 1 - r] as u32, 8) } else { const_bits(0, 8) })
         .collect();
+    let leaf0 = const_bits(leaf[0] as u32, 8); // the item's expected prefix byte
+
+    let n = scan.is_start.len();
+    let mut in_item = Vec::with_capacity(n);
+    let mut prefix_mask = Vec::with_capacity(n);
+    let mut found = Circuit::zero();
+    for p in 0..n {
+        let eq = eq_const(c, &scan.count[p], nibble as u32 + 1);
+        let within = ge_const(c, len_bits, payload_start + p + 1);
+        let ii = c.and(&eq, &within);
+        let pm = c.and(&ii, &scan.is_start[p]);
+        found = or(c, &found, &pm);
+        in_item.push(ii);
+        prefix_mask.push(pm);
+    }
+    let not_found = c.not(&found);
+
     let mut msg = Vec::with_capacity(node_len * 8);
     for q in 0..node_len {
         if q < payload_start {
@@ -258,12 +324,20 @@ pub fn wire_inlined_leaf_message(
             continue;
         }
         let p = q - payload_start;
-        let in_item = eq_const(c, &scan.count[p], nibble as u32 + 1); // includes the prefix
-        let leaf_at = select(c, &reversed, &scan.rem[p]); // 6-bit index
+        let leaf_at = select(c, &reversed, &scan.rem[p]);
         for j in 0..8 {
-            let d = c.xor(&leaf_at[j], &nb[8 * q + j]);
-            let sd = c.and(&in_item, &d);
-            msg.push(c.xor(&nb[8 * q + j], &sd));
+            let base = nb[8 * q + j].clone();
+            let d = c.xor(&leaf_at[j], &base);
+            let sd = c.and(&in_item[p], &d);
+            let mut m = c.xor(&base, &sd);
+            // pin the item's prefix to leaf[0] (overrides the rem alignment there)
+            let pd = c.xor(&leaf0[j], &m);
+            let psd = c.and(&prefix_mask[p], &pd);
+            m = c.xor(&m, &psd);
+            if p == 0 && j == 0 {
+                m = c.xor(&m, &not_found);
+            }
+            msg.push(m);
         }
     }
     msg
@@ -464,7 +538,9 @@ mod tests {
         // Distinct child [0,1,…,31] so both position AND order are validated.
         let child_bytes: [u8; 32] = std::array::from_fn(|b| b as u8);
         let child = const_bytes(&child_bytes);
-        let msg = wire_child_message(&mut c, &nb, &scan, payload_start, node.len(), nibble, &child);
+        let len_bits = const_bits(node.len() as u32, 18);
+        let msg =
+            wire_child_message(&mut c, &nb, &scan, payload_start, node.len(), nibble, &child, &len_bits);
 
         let low = c.build();
         let in_bits: Vec<bool> = node

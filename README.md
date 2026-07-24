@@ -6,11 +6,9 @@ batched calls to one standard hash*.
 
 Verifying an `eth_getProof` response is exactly that: a Merkle–Patricia-Trie (MPT)
 path where every parent→child edge is `keccak256(rlp(node)) == hash-stored-in-parent`.
-This crate builds that whole check as a Flock circuit — the Keccak hashing **and**
-the trie linking, routing, and value binding are enforced in-circuit, bound to the
-public `storage_root` in a single succinct opening. Because it rests only on
-Keccak + Flock's hash-based commitment, a bridge or light client built on it is
-**post-quantum**, unlike today's pairing-based proofs.
+The Keccak hashing **and**
+the trie linking, routing, and value binding are enforced in-circuit and bound to the
+public `storage_root`. 
 
 ## What it proves
 
@@ -21,9 +19,6 @@ soundness-critical done natively**:
   `keccak256(slot)` to `rlp(value)`;
 - **account:** `(state_root, address, account)` ⇒ the state trie maps
   `keccak256(address)` to `rlp([nonce, balance, storageRoot, codeHash])`.
-
-Wrong root / value / slot / account are rejected; unsupported node shapes are
-rejected, never mis-accepted.
 
 ## Two prover paths
 
@@ -65,10 +60,9 @@ For private node bytes with hidden sizes, use
 The end-to-end tests (`tests/flock_inclusion.rs`) prove the **real mainnet WETH**
 storage slot (6 branch nodes) and account (8 nodes) through both paths, plus
 synthetic **extension-node** and **inlined-leaf** paths and the soundness
-negatives. `keccak256_var` is checked against the reference for message lengths
-1..543; the in-circuit Keccak-f against `tiny_keccak` bit-for-bit.
+negatives. 
 
-## How it works (short version)
+## How it works 
 
 Everything is bits and `AND`/`XOR`, and Flock's shape (`C = I`) means you can't
 *assert* `x == y` — you must *build* one side to be the other. So:
@@ -80,11 +74,11 @@ Everything is bits and `AND`/`XOR`, and Flock's shape (`C = I`) means you can't
   opening (with a "fold" that collapses the 256-bit check to one operation);
 - routing (which slot at each node) follows the nibbles of the public key.
 
-The private path adds an in-circuit **columnar RLP scanner** (no RLC needed —
+The private path adds an in-circuit **columnar RLP scanner** (
 Keccak is inline, so bytes sit at fixed positions and the on-path item is picked
 by a per-position mask), plus **variable-length Keccak** so node sizes stay hidden.
 
-**Read `ARCHITECTURE.md`** for the full, plain-language walkthrough and the design
+**Read `ARCHITECTURE.md`** for the full walkthrough and the design
 rationale.
 
 ## Module map
@@ -106,7 +100,7 @@ flock_rlp.rs      end-to-end prove/verify — in-circuit-RLP (private, size-hidd
 flock_mpt.rs      earlier variant: native MPT + prove only the path's Keccak-f
 ```
 
-## Limitations (documented in `NEXT_STEPS.md`; none are soundness holes)
+## Limitations
 
 - **Inclusion only** — proving a slot is absent (exclusion) is handled by the
   native `mpt::verify_proof`, not yet by the circuits.
@@ -114,7 +108,3 @@ flock_mpt.rs      earlier variant: native MPT + prove only the path's Keccak-f
   hiding depth needs fixed-max path padding.
 - **`MAXNODE` = 544 B is a fixed global** (every branch pays 4 Keccak blocks);
   extension nodes are public by nature.
-
-## License
-
-Dual MIT / Apache-2.0, matching Flock.

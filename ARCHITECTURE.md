@@ -1,9 +1,5 @@
 # flock-eth-proofs 
 
-Circuits for attesting an Merkle Patricia Tree inclusion whether a storage slot's value or an account's fields implemented on flock.
-
----
-
 ## 1. The statement
 
 For **storage**: given public `(storage_root, slot, value)`, prove the storage
@@ -333,6 +329,18 @@ A cheating prover controls the witness/templates but must still hash to the fixe
 `storage_root`; by CR that forces the real nodes, against which every check runs.
 Wrong root/value/slot/account are all rejected (tested). Unsupported node shapes
 are **rejected, never mis-accepted**.
+
+**On-path item, private path (`flock_rlp`).** Because that path trusts the
+prover-supplied per-node descriptors (the verifier holds no node bytes), the mask
+that places the child could silently collapse when the on-path item is *not* a
+present 32-byte hash — an empty `0x80` slot, a mislabeled kind, or a nibble in the
+zero-padding — leaving the value unconstrained (a real exclusion-forgery bug, now
+fixed and regression-tested in `flock_rlp::tests::exclusion_forgery_is_rejected`).
+The fix is **constructive**: `wire_child_message` pins the on-path prefix to `0xa0`
+and adds a "found inside the real length `L`" penalty, so any non-present-hash
+on-path item flips the hashed message and breaks the chain
+(`wire_inlined_leaf_message` pins `leaf[0]` analogously). The native path was
+always safe — its verifier re-runs `plan_hashed` on authenticated templates.
 
 ---
 

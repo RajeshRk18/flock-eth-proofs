@@ -171,8 +171,9 @@ fn build_chain(descs: &[NodeDesc], key: &[u8; 32], leaf: &Leaf) -> BranchChain {
                 let nb: Vec<Lin> = (0..MAXNODE * 8).map(|_| c.input()).collect();
                 let len_bits = parse_node_len(&mut c, &nb, *payload_start);
                 let scan = scan_branch(&mut c, &nb, *payload_start, MAXNODE - payload_start);
-                let msg =
-                    wire_child_message(&mut c, &nb, &scan, *payload_start, MAXNODE, *nibble, &child);
+                let msg = wire_child_message(
+                    &mut c, &nb, &scan, *payload_start, MAXNODE, *nibble, &child, &len_bits,
+                );
                 keccak256_var(&mut c, &msg, &len_bits, MAXBLOCKS)
             }
             NodeBuild::BranchLeaf { payload_start, nibble } => {
@@ -184,7 +185,7 @@ fn build_chain(descs: &[NodeDesc], key: &[u8; 32], leaf: &Leaf) -> BranchChain {
                 let len_bits = parse_node_len(&mut c, &nb, *payload_start);
                 let scan = scan_branch(&mut c, &nb, *payload_start, MAXNODE - payload_start);
                 let msg = wire_inlined_leaf_message(
-                    &mut c, &nb, &scan, *payload_start, MAXNODE, *nibble, leaf_bytes,
+                    &mut c, &nb, &scan, *payload_start, MAXNODE, *nibble, leaf_bytes, &len_bits,
                 );
                 keccak256_var(&mut c, &msg, &len_bits, MAXBLOCKS)
             }
@@ -568,6 +569,50 @@ mod tests {
         bad_slot[0] ^= 1;
         assert!(verify_storage_rlp(&proof, &root, &bad_slot, &value).is_err(), "wrong slot");
         eprintln!("in-circuit-RLP prove/verify OK: {} branches (private bytes)", hashed.len());
+    }
+
+    #[test]
+    fn exclusion_forgery_is_rejected() {
+        // SECURITY: an ABSENT slot whose key diverges at an empty branch slot must
+        // NOT be provable as mapping to an arbitrary value.
+        let mut trie = EthTrie::new(Arc::new(MemoryDB::new(true)));
+        for s in 0u32..600 {
+            let mut slot = [0u8; 32];
+            slot[28..32].copy_from_slice(&s.to_be_bytes());
+            trie.insert(&keccak256(&slot), &rlp::encode_bytes(&[(s as u8) | 1; 32])).unwrap();
+        }
+        let root = trie.root_hash().unwrap().0;
+
+        // Find an absent slot whose exclusion path is all branches ending at an
+        // empty on-path slot (Case A).
+        let mut found = None;
+        for s in 600u32..4000 {
+            let mut slot = [0u8; 32];
+            slot[28..32].copy_from_slice(&s.to_be_bytes());
+            let key = keccak256(&slot);
+            let p = trie.get_proof(&key).unwrap();
+            if p.iter().all(|n| rlp::decode(n).unwrap().into_list().unwrap().len() == 17) {
+                // last node is a branch; check the on-path nibble slot is empty
+                let depth = p.len() - 1;
+                let nib = (key[depth / 2] >> (4 * (1 - depth % 2))) & 0xf;
+                let last = rlp::decode(&p[depth]).unwrap().into_list().unwrap();
+                if last[nib as usize].is_empty_bytes() {
+                    found = Some((slot, p));
+                    break;
+                }
+            }
+        }
+        let (absent_slot, exclusion_path) = found.expect("an all-branch empty-slot exclusion path");
+        let hashed: Vec<&[u8]> = exclusion_path.iter().map(|v| v.as_slice()).collect();
+
+        // A cheating prover claims the absent slot maps to a nonzero value.
+        let forged_value = [0x42u8; 32];
+        let attack = prove_storage_rlp(&root, &absent_slot, &forged_value, &hashed)
+            .and_then(|proof| {
+                verify_storage_rlp(&proof, &root, &absent_slot, &forged_value)
+                    .map_err(|_| MptError::NotIncluded(0))
+            });
+        assert!(attack.is_err(), "SOUNDNESS: exclusion forgery must be rejected");
     }
 
     #[test]

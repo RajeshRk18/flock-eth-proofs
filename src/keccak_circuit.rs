@@ -195,7 +195,7 @@ pub fn keccak256_full(c: &mut Circuit, msg_bits: &[Lin], n_bytes: usize) -> Vec<
 
 /// `1` iff the unsigned value of `bits` (LSB-first) is `>= t` — a borrow-subtract
 /// comparator (no final borrow ⇒ `>=`). `t` must fit in `bits.len()` bits.
-fn ge_const(c: &mut Circuit, bits: &[Lin], t: usize) -> Lin {
+pub(crate) fn ge_const(c: &mut Circuit, bits: &[Lin], t: usize) -> Lin {
     let mut borrow = Circuit::zero();
     for (i, v) in bits.iter().enumerate() {
         let ti = (t >> i) & 1 == 1;
@@ -281,6 +281,12 @@ pub fn keccak256_var(
         squeezes.push(state[0..256].to_vec());
     }
 
+    // Defense-in-depth: for L >= maxbytes the padding above degenerates (no 0x01
+    // domain byte), so force the digest to all-zero — which can never equal a real
+    // Keccak output, breaking any chain that tries to over-run the buffer.
+    let over_max = ge_const(c, len_bits, maxbytes);
+    let ok = c.not(&over_max);
+
     // Digest = squeeze after the selected (last) block.
     (0..256)
         .map(|i| {
@@ -289,7 +295,7 @@ pub fn keccak256_var(
                 let t = c.and(&blk_sel[b], &squeezes[b][i]);
                 acc = c.xor(&acc, &t);
             }
-            acc
+            c.and(&acc, &ok)
         })
         .collect()
 }

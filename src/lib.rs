@@ -39,7 +39,7 @@
 //! * [`proof`]    — `eth_getProof` JSON model for loading real RPC responses.
 //! * [`circuit`] / [`keccak_circuit`] — the only-ANDs boolean builder + Keccak.
 //! * [`storage_circuit`] — the in-circuit MPT-inclusion statement (sound glue).
-//! * [`rlp_circuit`] — in-circuit RLP scan (columnar, no RLC) for private bytes.
+//! * [`rlp_circuit`] — in-circuit RLP scan  for private bytes.
 //! * [`flock_bind`] / [`flock_storage`] — public binding + native-RLP prove/verify.
 //! * [`flock_rlp`] — in-circuit-RLP prove/verify with the node bytes private.
 
