@@ -258,7 +258,10 @@ fn descs(hashed: &[&[u8]], key: &[u8; 32]) -> Result<(Vec<NodeDesc>, usize)> {
         let last = i + 1 == hashed.len();
         match items.len() {
             17 => {
-                let inlined_leaf = matches!(items.get(nibbles[depth] as usize), Some(rlp::Rlp::List(_)));
+                let inlined_leaf = matches!(
+                    crate::storage_circuit::branch_on_path(&items, nibbles[depth] as usize, depth)?,
+                    crate::storage_circuit::OnPathChild::Inlined
+                );
                 if inlined_leaf && !last {
                     return Err(MptError::Unsupported(depth, "inlined non-terminal child".into()));
                 }

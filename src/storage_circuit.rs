@@ -89,6 +89,28 @@ pub fn hash_regions_contains(node: &[u8], hash: &[u8; 32]) -> bool {
     find_subslice(node, hash).is_some()
 }
 
+/// The on-path child of a branch node, classified once so both the native walk
+/// ([`plan_hashed`]) and the in-circuit descriptor walk (`flock_rlp::descs`) share
+/// the same reject-on-absence rule — the drift point that once caused a soundness
+/// bug. An empty slot means the key is *absent*.
+pub enum OnPathChild<'a> {
+    /// A 32-byte child hash (the payload slice).
+    Hash(&'a [u8]),
+    /// An inlined child (a nested RLP list) — supported only as the terminal leaf.
+    Inlined,
+}
+
+/// Classify a branch's on-path item at `nibble`, rejecting an empty slot (absent)
+/// or a non-32-byte, non-list slot (unsupported).
+pub fn branch_on_path<'a>(items: &[Rlp<'a>], nibble: usize, depth: usize) -> Result<OnPathChild<'a>> {
+    match &items[nibble] {
+        Rlp::Bytes(b) if b.len() == 32 => Ok(OnPathChild::Hash(b)),
+        Rlp::Bytes(b) if b.is_empty() => Err(MptError::NotIncluded(depth)),
+        Rlp::List(_) => Ok(OnPathChild::Inlined),
+        Rlp::Bytes(b) => Err(MptError::Unsupported(depth, format!("inlined {}-byte child", b.len()))),
+    }
+}
+
 /// Walk the hashed nodes `[root, …, parent-of-leaf]` following `key`'s nibbles,
 /// deriving each on-path child offset **from the key nibble** (branch) or the
 /// extension's stored partial path (checked against the key). Returns the offsets
@@ -135,17 +157,13 @@ pub fn plan_hashed(hashed: &[&[u8]], key: &[u8; 32]) -> Result<Plan> {
                     return Err(MptError::NotIncluded(pos)); // key terminates at a branch
                 }
                 let nib = nibbles[pos] as usize; // 0..=15
-                match &items[nib] {
-                    Rlp::Bytes(b) if b.len() == 32 => {
+                match branch_on_path(&items, nib, pos)? {
+                    OnPathChild::Hash(b) => {
                         child_offs.push(b.as_ptr() as usize - base);
                         pos += 1;
                     }
-                    Rlp::Bytes(b) if b.is_empty() => {
-                        return Err(MptError::NotIncluded(pos)); // empty slot ⇒ absent
-                    }
-                    Rlp::List(_) => {
-                        // Inlined child. Supported only as the terminal leaf in the
-                        // last hashed node (its RLP occupies one contiguous region).
+                    OnPathChild::Inlined => {
+                        // Supported only as the terminal leaf in the last hashed node.
                         if i + 1 != n {
                             return Err(MptError::Unsupported(pos, "inlined non-terminal child".into()));
                         }
@@ -157,9 +175,6 @@ pub fn plan_hashed(hashed: &[&[u8]], key: &[u8; 32]) -> Result<Plan> {
                             depth: pos + 1, // branch consumes one nibble; leaf holds the rest
                             embedded_leaf_len: Some(e - s),
                         });
-                    }
-                    Rlp::Bytes(b) => {
-                        return Err(MptError::Unsupported(pos, format!("inlined {}-byte child", b.len())));
                     }
                 }
             }
