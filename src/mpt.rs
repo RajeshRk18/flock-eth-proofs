@@ -14,7 +14,7 @@
 //! references, so a successful lookup *is* the hash check. In Flock terms:
 //!   * `F` = one `keccak256(rlp(node))` evaluation (the bulk), and
 //!   * `G` = the linear "child-hash sits at this offset in the parent" wiring
-//!           plus the public direction nibbles — Flock's Merkle-path glue.
+//!     plus the public direction nibbles — Flock's Merkle-path glue.
 
 use std::collections::HashMap;
 
@@ -114,9 +114,7 @@ fn child_to_next(child: Rlp<'_>) -> Result<Next<'_>> {
             h.copy_from_slice(b);
             Ok(Next::Hash(h))
         }
-        Rlp::Bytes(b) if b.is_empty() => {
-            Err(MptError::Rlp("descended into empty child reference".into()))
-        }
+        Rlp::Bytes([]) => Err(MptError::Rlp("descended into empty child reference".into())),
         Rlp::Bytes(b) => Err(MptError::Rlp(format!(
             "child reference is a {}-byte string (expected 32 or embedded node)",
             b.len()

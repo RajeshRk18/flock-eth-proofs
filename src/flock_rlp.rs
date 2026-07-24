@@ -11,21 +11,9 @@
 //! v1 covers all-branch paths (the common storage shape); extension/leaf-in-node
 //! and generic RLP length forms extend the scanner.
 
-use flock_prover::challenger::{Challenger, FsChallenger};
-use flock_prover::field::F128;
-use flock_prover::lincheck::{QuirkyPoint, pack_z_lincheck_from_packed};
-use flock_prover::pcs::ligerito::LigeritoProfile;
-use flock_prover::pcs::{
-    self, BatchOpeningProofLigerito, Commitment, PackedDirectClaimRef, PcsParams,
-};
-use flock_prover::prover::prove_fast_core;
-use flock_prover::verifier::{self, VerifyError};
-use flock_prover::zerocheck::PaddingSpec;
-
 use crate::account;
 use crate::circuit::{Circuit, Lin};
 use crate::error::{MptError, Result};
-use crate::flock_bind::{FoldProof, fold_claim, fold_claim_point, fold_prove, fold_verify, root_weights};
 use crate::keccak256;
 use crate::keccak_circuit::{byte_major, keccak256_full, keccak256_var};
 use crate::nibbles::bytes_to_nibbles;
@@ -141,6 +129,7 @@ pub struct BranchChain {
 /// Build the in-circuit-RLP chain for `[root, …, parent-of-leaf]` (branches and
 /// extensions). Each node's on-path child is wired to the next node's in-circuit
 /// digest; the deepest node's child is the public `leaf_hash`.
+#[allow(clippy::needless_range_loop)] // `q` is a positional index into prefix + child, not a plain iter
 fn build_chain(descs: &[NodeDesc], key: &[u8; 32], leaf: &Leaf) -> BranchChain {
     let (plans, _depth) = build_plans(descs, key);
     let n = plans.len();
@@ -199,7 +188,7 @@ fn build_chain(descs: &[NodeDesc], key: &[u8; 32], leaf: &Leaf) -> BranchChain {
         digests[i] = byte_major(&raw);
     }
 
-    while c.width() % 256 != 0 {
+    while !c.width().is_multiple_of(256) {
         c.and(&Circuit::one(), &Circuit::one());
     }
     let digest_word0 = c.width() / 128;
@@ -425,11 +414,11 @@ mod tests {
         let chain = build_chain(&node_descs, &key, &leaf);
         let low = chain.circuit.build();
         let val = chain.circuit.eval(&chain.witness_bits(&hashed), low.k);
-        for i in 0..32 {
+        for (i, &ri) in root.iter().enumerate() {
             for j in 0..8 {
                 assert_eq!(
                     Circuit::read(&chain.digest[8 * i + j], &val),
-                    (root[i] >> j) & 1 == 1,
+                    (ri >> j) & 1 == 1,
                     "root digest byte {i} bit {j}"
                 );
             }

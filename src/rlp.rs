@@ -8,7 +8,9 @@
 //! RLP (Recursive Length Prefix) encodes two kinds of item:
 //!   * a **byte string**, and
 //!   * a **list** of items.
+//!
 //! The first byte selects the case and the length encoding:
+//!
 //!   * `0x00..=0x7f` — the byte is itself a 1-byte string.
 //!   * `0x80..=0xb7` — short string, `len = first - 0x80` (0..=55).
 //!   * `0xb8..=0xbf` — long string, next `first-0xb7` bytes are the length.

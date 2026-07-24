@@ -80,7 +80,6 @@ fn cheating_witness_fails_to_satisfy() {
     // (the in-circuit guarantee we will rely on for MPT constraints).
     let (m, k_log) = (14usize, 6usize);
     let r1cs = pin_first_g_zero(m, k_log, 6, 3);
-    let k = 1usize << k_log;
     let mut z = vec![false; r1cs.n()];
     z[1] = true; // wire 1 must be pinned to 0 → violates
     assert!(!r1cs.satisfies(&z));

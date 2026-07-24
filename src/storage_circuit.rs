@@ -105,7 +105,7 @@ pub enum OnPathChild<'a> {
 pub fn branch_on_path<'a>(items: &[Rlp<'a>], nibble: usize, depth: usize) -> Result<OnPathChild<'a>> {
     match &items[nibble] {
         Rlp::Bytes(b) if b.len() == 32 => Ok(OnPathChild::Hash(b)),
-        Rlp::Bytes(b) if b.is_empty() => Err(MptError::NotIncluded(depth)),
+        Rlp::Bytes([]) => Err(MptError::NotIncluded(depth)),
         Rlp::List(_) => Ok(OnPathChild::Inlined),
         Rlp::Bytes(b) => Err(MptError::Unsupported(depth, format!("inlined {}-byte child", b.len()))),
     }
@@ -243,10 +243,10 @@ pub fn build_inclusion(hashed: &[&[u8]], key: &[u8; 32], trie_value: &[u8]) -> R
         })
         .collect();
 
-    if let Some(len) = plan.embedded_leaf_len {
-        if leaf.len() != len {
-            return Err(MptError::LeafMismatch); // wrong value/key ⇒ region size differs
-        }
+    if let Some(len) = plan.embedded_leaf_len
+        && leaf.len() != len
+    {
+        return Err(MptError::LeafMismatch); // wrong value/key ⇒ region size differs
     }
     Ok(build_wired(hashed, &plan.child_offs, &specs))
 }
@@ -321,7 +321,7 @@ fn finish(
     digests: Vec<Vec<Lin>>,
     input_positions: Vec<(usize, usize, usize)>,
 ) -> StorageCircuit {
-    while c.width() % 256 != 0 {
+    while !c.width().is_multiple_of(256) {
         c.and(&Circuit::one(), &Circuit::one());
     }
     let digest_word0 = c.width() / 128;
@@ -410,11 +410,11 @@ mod tests {
         // equal the public storage_root bit-for-bit.
         let inputs = sc.inputs_from_path(&hashed);
         let val = sc.circuit.eval(&inputs, low.k);
-        for i in 0..32 {
+        for (i, &ri) in storage_root.iter().enumerate() {
             for j in 0..8 {
                 assert_eq!(
                     Circuit::read(&sc.digest[8 * i + j], &val),
-                    (storage_root[i] >> j) & 1 == 1,
+                    (ri >> j) & 1 == 1,
                     "digest byte {i} bit {j}"
                 );
             }

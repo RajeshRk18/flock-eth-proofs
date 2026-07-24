@@ -55,7 +55,7 @@ pub fn keccak_f(c: &mut Circuit, input: &[Lin]) -> Vec<Lin> {
     assert_eq!(input.len(), 1600);
     let mut a: Vec<Lin> = input.to_vec();
 
-    for round in 0..24 {
+    for &rc in RC.iter() {
         // θ
         let mut col = vec![Circuit::zero(); 5 * 64];
         for x in 0..5 {
@@ -110,7 +110,7 @@ pub fn keccak_f(c: &mut Circuit, input: &[Lin]) -> Vec<Lin> {
 
         // ι:  a[0][0] ⊕= RC[round]
         for z in 0..64 {
-            if (RC[round] >> z) & 1 == 1 {
+            if (rc >> z) & 1 == 1 {
                 let w = a[idx(0, 0, z)].clone();
                 a[idx(0, 0, z)] = c.not(&w);
             }
@@ -387,12 +387,12 @@ mod tests {
         }
         let val = c.eval(&in_bits, low.k);
         let expected = keccak256(&msg);
-        for i in 0..32 {
+        for (i, &ei) in expected.iter().enumerate() {
             for j in 0..8 {
                 let oi = (i / 8) * 64 + 8 * (i % 8) + j;
                 assert_eq!(
                     Circuit::read(&out[oi], &val),
-                    (expected[i] >> j) & 1 == 1,
+                    (ei >> j) & 1 == 1,
                     "digest byte {i} bit {j}"
                 );
             }
@@ -425,12 +425,12 @@ mod tests {
             }
             let val = c.eval(&in_bits, low.k);
             let expected = keccak256(&msg);
-            for i in 0..32 {
+            for (i, &ei) in expected.iter().enumerate() {
                 for j in 0..8 {
                     let oi = (i / 8) * 64 + 8 * (i % 8) + j;
                     assert_eq!(
                         Circuit::read(&out[oi], &val),
-                        (expected[i] >> j) & 1 == 1,
+                        (ei >> j) & 1 == 1,
                         "len {len} digest byte {i} bit {j}"
                     );
                 }
@@ -457,12 +457,12 @@ mod tests {
             }
             let val = c.eval(&in_bits, low.k);
             let expected = keccak256(&msg);
-            for i in 0..32 {
+            for (i, &ei) in expected.iter().enumerate() {
                 for j in 0..8 {
                     let oi = (i / 8) * 64 + 8 * (i % 8) + j;
                     assert_eq!(
                         Circuit::read(&out[oi], &val),
-                        (expected[i] >> j) & 1 == 1,
+                        (ei >> j) & 1 == 1,
                         "len {len} digest byte {i} bit {j}"
                     );
                 }

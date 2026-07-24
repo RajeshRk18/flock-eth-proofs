@@ -23,6 +23,7 @@
 //!     it reaches 0 the next byte begins a new item.
 //!   * `count` — how many items have started so far (5 bits); item `i` is the bytes
 //!     with `count == i+1`.
+//!
 //! Transitions read only the current byte and the previous byte's state, so every
 //! constraint is local. Item `i`'s on-path payload (a 32-byte child hash) is then
 //! `count == i+1` AND `not is_start`; the `0xa0` prefix sets `rem = 32` and the 32
@@ -211,6 +212,7 @@ fn select(c: &mut Circuit, vals: &[Vec<Lin>], idx_bits: &[Lin]) -> Vec<Lin> {
 /// penalty XORs `¬found` into the first payload byte, so if the on-path prefix never
 /// appears inside the real node `[0, L)` the hash also breaks. `len_bits` is the
 /// node's real length `L` (witness), which bounds the real region.
+#[allow(clippy::too_many_arguments)] // wiring primitive: each arg is load-bearing
 pub fn wire_child_message(
     c: &mut Circuit,
     nb: &[Lin],
@@ -285,6 +287,7 @@ pub fn const_bytes(bytes: &[u8; 32]) -> Vec<Vec<Lin>> {
 /// to the real node `[0, L)`, its **prefix is pinned to `leaf[0]`** (the rem-based
 /// alignment alone would mis-place it for a short/empty item), and a
 /// found-within-`L` penalty breaks the hash if the on-path prefix is absent.
+#[allow(clippy::too_many_arguments)] // wiring primitive: each arg is load-bearing
 pub fn wire_inlined_leaf_message(
     c: &mut Circuit,
     nb: &[Lin],

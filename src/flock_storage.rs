@@ -56,9 +56,9 @@ pub fn prove_inclusion(
     // Prover-side guard: with the real siblings the in-circuit root digest must
     // equal the claimed root — else the (key,value,root) statement is false.
     let val = sc.circuit.eval(&inputs, low.k);
-    for i in 0..32 {
+    for (i, &ri) in root.iter().enumerate() {
         for j in 0..8 {
-            if Circuit::read(&sc.digest[8 * i + j], &val) != ((root[i] >> j) & 1 == 1) {
+            if Circuit::read(&sc.digest[8 * i + j], &val) != ((ri >> j) & 1 == 1) {
                 return Err(MptError::LeafMismatch);
             }
         }
@@ -117,7 +117,7 @@ pub fn prove_storage(
     let key = keccak256(slot);
     let trie_value = storage_trie_value(value);
     let k = n_hashed(full_proof)?;
-    prove_inclusion(&storage_root, &key, &trie_value, &full_proof[..k])
+    prove_inclusion(storage_root, &key, &trie_value, &full_proof[..k])
 }
 
 /// Verify a storage inclusion proof for `slot -> value` under `storage_root`.
@@ -143,7 +143,7 @@ pub fn prove_account(
     let key = keccak256(address);
     let trie_value = account::encode_account(acct);
     let k = n_hashed(full_proof)?;
-    prove_inclusion(&state_root, &key, &trie_value, &full_proof[..k])
+    prove_inclusion(state_root, &key, &trie_value, &full_proof[..k])
 }
 
 /// Verify an account inclusion proof for `address -> account` under `state_root`.
