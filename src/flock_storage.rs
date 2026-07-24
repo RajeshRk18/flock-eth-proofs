@@ -19,80 +19,27 @@
 //! the node framing — which the root binding forces equal to the real trie nodes,
 //! so those native checks are checking the real trie (see [`crate::storage_circuit`]).
 
-use flock_prover::challenger::{Challenger, FsChallenger};
-use flock_prover::field::F128;
-use flock_prover::lincheck::{QuirkyPoint, pack_z_lincheck_from_packed};
-use flock_prover::pcs::ligerito::LigeritoProfile;
-use flock_prover::pcs::{
-    self, BatchOpeningProofLigerito, Commitment, PackedDirectClaimRef, PcsParams,
-};
-use flock_prover::prover::prove_fast_core;
-use flock_prover::verifier::{self, VerifyError};
-use flock_prover::zerocheck::PaddingSpec;
-
 use crate::account::{self, Account};
 use crate::circuit::Circuit;
 use crate::error::{MptError, Result};
-use crate::flock_bind::{FoldProof, fold_claim, fold_claim_point, fold_prove, fold_verify, root_weights};
+use crate::flock_bind::{BoundProof, ProofError, prove_bound, verify_bound};
 use crate::keccak256;
 use crate::rlp;
 use crate::storage_circuit::{build_inclusion, n_hashed};
 
-/// A self-contained in-circuit MPT inclusion proof (single Ligerito opening).
+/// Domain separator for the native-RLP prover's Fiat–Shamir transcript.
+const DOMAIN: &[u8] = b"flock-eth-proofs/native-inclusion";
+
+/// A native-RLP MPT inclusion proof: the proving frame plus the public templates.
 pub struct InclusionProof {
-    pub commitment: Commitment,
-    pub zerocheck: flock_prover::zerocheck::ZerocheckProof,
-    pub lincheck: flock_prover::lincheck::LincheckProof,
-    pub fold: FoldProof,
-    pub pcs_open: BatchOpeningProofLigerito,
-    pub digest_word0: usize,
-    pub m: usize,
+    pub bound: BoundProof,
     /// The hashed nodes (siblings zeroed) — public structural data the verifier
-    /// rebuilds the circuit from. Authenticated by the root binding: any deviation
-    /// from the real trie nodes breaks the hash chain.
+    /// rebuilds the circuit from. Authenticated by the root binding.
     pub templates: Vec<Vec<u8>>,
 }
 
-#[derive(Debug)]
-pub enum StorageError {
-    /// The path/statement is not a valid inclusion (see [`MptError`]).
-    Mpt(MptError),
-    Core(VerifyError),
-    Fold(String),
-    Pcs(pcs::VerifyError),
-}
-
-impl From<MptError> for StorageError {
-    fn from(e: MptError) -> Self {
-        StorageError::Mpt(e)
-    }
-}
-
-const PROFILE: LigeritoProfile = LigeritoProfile::Fast;
-
-fn pcs_params(m: usize) -> PcsParams {
-    PcsParams {
-        m,
-        log_inv_rate: 1,
-        log_batch_size: 6, // must match Ligerito config initial_k
-        profile: PROFILE,
-    }
-}
-
-/// #5 — bind the public statement into the transcript before any challenge.
-fn absorb_statement<Ch: Challenger>(ch: &mut Ch, root: &[u8; 32], key: &[u8; 32], trie_value: &[u8]) {
-    ch.observe_label(b"flock-eth-proofs/mpt-inclusion-v1");
-    ch.observe_bytes(root);
-    ch.observe_bytes(key);
-    ch.observe_bytes(trie_value);
-}
-
-fn x_outer_full(p: &QuirkyPoint) -> Vec<F128> {
-    let mut v = Vec::with_capacity(p.x_inner_rest.len() + p.x_outer.len());
-    v.extend_from_slice(&p.x_inner_rest);
-    v.extend_from_slice(&p.x_outer);
-    v
-}
+/// Stable error name for callers.
+pub use crate::flock_bind::ProofError as StorageError;
 
 /// Prove `trie[root]` maps `key` to `trie_value`, given the hashed path nodes
 /// `hashed = [root, …, parent-of-leaf]` (the leaf is reconstructed natively).
@@ -119,73 +66,14 @@ pub fn prove_inclusion(
 
     let z = sc.circuit.witness(&inputs, &low);
     debug_assert!(low.r1cs.satisfies(&z));
-    let z_packed = pcs::pack_witness(&z, low.m);
-    let params = pcs_params(low.m);
-    let r1cs = &low.r1cs;
-
-    let mut ch = FsChallenger::new(b"flock-eth-proofs/mpt-inclusion");
-    absorb_statement(&mut ch, root, key, trie_value); // #5
-
-    // #1 — base R1CS, stop before the open.
-    let a_packed = r1cs.apply_a_packed(&z_packed);
-    let b_packed = r1cs.apply_b_packed(&z_packed);
-    let z_lc = pack_z_lincheck_from_packed(&z_packed, r1cs.m, r1cs.k_log);
-    let core = prove_fast_core(
-        r1cs,
-        &params,
-        z_packed,
-        a_packed,
-        b_packed,
-        z_lc,
-        r1cs.csc_lincheck_circuit(),
-        &mut ch,
-    );
-
-    // #3+#4 — fold the two root-digest words against the `root` halves.
-    let w0 = sc.digest_word0;
-    let g = [core.z_packed[w0], core.z_packed[w0 + 1]];
-    let rho = ch.sample_f128();
-    let (w, _rhs) = root_weights(rho, root);
-    let (fold, r) = fold_prove(w, g, &mut ch);
-    let extra = fold_claim(w0, r, fold.g_at_point, params.m);
-
-    // #1+#2 — single Ligerito mixed-open: base ab/c claims + the fold claim.
-    let ab_x = x_outer_full(&core.ab.point);
-    let c_x = x_outer_full(&core.c.point);
-    let pre_ab: Option<&[F128]> = core.s_hat_v_ab.as_deref();
-    let pre_c: Option<&[F128]> = Some(core.s_hat_v_c.as_slice());
-    let padding = PaddingSpec::dense(params.m);
-    let lig_config =
-        pcs::ligerito::prover_config_for(params.m - pcs::LOG_PACKING, params.log_batch_size, PROFILE)
-            .expect("ligerito prover config");
-    let pcs_open = pcs::open_batch_mixed_ligerito_with_precomputed_s_hat_v(
-        core.z_packed,
-        &core.prover_data,
-        &core.commitment,
-        &[ab_x.as_slice(), c_x.as_slice()],
-        &[pre_ab, pre_c],
-        std::slice::from_ref(&extra),
-        &padding,
-        &lig_config,
-        &mut ch,
-    );
+    let bound = prove_bound(&low, sc.digest_word0, &z, DOMAIN, root, key, trie_value);
 
     // Templates: hashed nodes with sibling bytes zeroed (public, authenticated).
     let mut templates: Vec<Vec<u8>> = hashed.iter().map(|n| n.to_vec()).collect();
     for &(ni, byte, _bit) in &sc.input_positions {
         templates[ni][byte] = 0;
     }
-
-    Ok(InclusionProof {
-        commitment: core.commitment,
-        zerocheck: core.zc_proof,
-        lincheck: core.lc_proof,
-        fold,
-        pcs_open,
-        digest_word0: w0,
-        m: params.m,
-        templates,
-    })
+    Ok(InclusionProof { bound, templates })
 }
 
 /// Verify an inclusion proof. The verifier **re-derives** the whole plan (offsets,
@@ -200,56 +88,10 @@ pub fn verify_inclusion(
     let templates: Vec<&[u8]> = proof.templates.iter().map(|v| v.as_slice()).collect();
     let sc = build_inclusion(&templates, key, trie_value)?;
     let low = sc.circuit.build_min_m(22);
-    if low.m != proof.m || sc.digest_word0 != proof.digest_word0 {
-        return Err(StorageError::Fold("circuit shape mismatch".into()));
+    if low.m != proof.bound.m || sc.digest_word0 != proof.bound.digest_word0 {
+        return Err(ProofError::Shape("circuit shape mismatch".into()));
     }
-    let r1cs = &low.r1cs;
-    let params = pcs_params(low.m);
-
-    let mut ch = FsChallenger::new(b"flock-eth-proofs/mpt-inclusion");
-    absorb_statement(&mut ch, root, key, trie_value); // #5
-
-    // #1 — base R1CS verify (no open).
-    let (ab, c) = verifier::verify_core(
-        r1cs,
-        &proof.zerocheck,
-        &proof.lincheck,
-        &proof.commitment,
-        r1cs.csc_lincheck_circuit(),
-        &mut ch,
-    )
-    .map_err(StorageError::Core)?;
-
-    // #3+#4 — recover the fold point + final claim.
-    let rho = ch.sample_f128();
-    let (w, rhs) = root_weights(rho, root);
-    let r = fold_verify(&proof.fold, w, rhs, &mut ch).map_err(StorageError::Fold)?;
-    let claim_pt = fold_claim_point(proof.digest_word0, r, proof.m);
-    let pd = PackedDirectClaimRef {
-        point: &claim_pt,
-        value: proof.fold.g_at_point,
-    };
-
-    // #1+#2 — single Ligerito mixed-open verify.
-    let ab_x = x_outer_full(&ab.point);
-    let c_x = x_outer_full(&c.point);
-    let v_config = pcs::ligerito::verifier_config_for(
-        params.m - pcs::LOG_PACKING,
-        params.log_batch_size,
-        PROFILE,
-    )
-    .expect("ligerito verifier config");
-    pcs::verify_opening_batch_ligerito_mixed(
-        &proof.commitment,
-        &[ab.value, c.value],
-        &[ab.point.z_skip, c.point.z_skip],
-        &[ab_x.as_slice(), c_x.as_slice()],
-        std::slice::from_ref(&pd),
-        &proof.pcs_open,
-        &v_config,
-        &mut ch,
-    )
-    .map_err(StorageError::Pcs)
+    verify_bound(&low, &proof.bound, DOMAIN, root, key, trie_value)
 }
 
 // ---------------------------------------------------------------------------

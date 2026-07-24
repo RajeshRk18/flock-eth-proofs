@@ -14,7 +14,15 @@ use flock_prover::pcs::{
     self, Commitment, DirectEqInd, PackedDirectClaim, PackedDirectClaimRef, PcsParams, ProverData,
     ring_switch,
 };
-use flock_prover::zerocheck::PaddingSpec;
+use flock_prover::zerocheck::{PaddingSpec, ZerocheckProof};
+use flock_prover::challenger::{Challenger, FsChallenger};
+use flock_prover::lincheck::{LincheckProof, QuirkyPoint, pack_z_lincheck_from_packed};
+use flock_prover::prover::prove_fast_core;
+use flock_prover::verifier::{self, VerifyError};
+use flock_prover::pcs::BatchOpeningProofLigerito;
+use flock_prover::pcs::ligerito::LigeritoProfile;
+use crate::circuit::Lowered;
+use crate::error::MptError;
 
 /// The multilinear point (length `m-7`) selecting packed word `word_index`.
 /// LSB-first Boolean coordinates (validated by the self-test below).
@@ -167,6 +175,157 @@ pub fn fold_claim(word0: usize, r: F128, g_at_point: F128, m: usize) -> PackedDi
         value: g_at_point,
         eq_ind,
     }
+}
+
+// ---------------------------------------------------------------------------
+// The proving frame: bind a circuit's root-digest region to a public `root` and
+// produce/verify ONE Ligerito opening. Both provers are adapters over this.
+// ---------------------------------------------------------------------------
+
+const PROFILE: LigeritoProfile = LigeritoProfile::Fast;
+
+/// PCS params for the fast/Ligerito profile (`m >= 22`, batch 6).
+pub fn pcs_params(m: usize) -> PcsParams {
+    PcsParams { m, log_inv_rate: 1, log_batch_size: 6, profile: PROFILE }
+}
+
+fn x_outer_full(p: &QuirkyPoint) -> Vec<F128> {
+    let mut v = Vec::with_capacity(p.x_inner_rest.len() + p.x_outer.len());
+    v.extend_from_slice(&p.x_inner_rest);
+    v.extend_from_slice(&p.x_outer);
+    v
+}
+
+/// Bind the public statement into Fiat–Shamir first; `domain` separates provers.
+fn absorb<Ch: Challenger>(ch: &mut Ch, domain: &[u8], root: &[u8; 32], key: &[u8; 32], trie_value: &[u8]) {
+    ch.observe_label(domain);
+    ch.observe_bytes(root);
+    ch.observe_bytes(key);
+    ch.observe_bytes(trie_value);
+}
+
+/// Every way the proving frame can reject.
+#[derive(Debug)]
+pub enum ProofError {
+    /// The statement/path is not a valid inclusion (build step).
+    Mpt(MptError),
+    Core(VerifyError),
+    Fold(String),
+    Pcs(pcs::VerifyError),
+    /// Verifier rebuilt a differently-shaped circuit than the proof.
+    Shape(String),
+}
+impl From<MptError> for ProofError {
+    fn from(e: MptError) -> Self {
+        ProofError::Mpt(e)
+    }
+}
+
+/// A circuit's base R1CS proof + the folded root binding, as one Ligerito opening.
+pub struct BoundProof {
+    pub commitment: Commitment,
+    pub zerocheck: ZerocheckProof,
+    pub lincheck: LincheckProof,
+    pub fold: FoldProof,
+    pub pcs_open: BatchOpeningProofLigerito,
+    pub digest_word0: usize,
+    pub m: usize,
+}
+
+/// Prove: base R1CS, fold the 2 root-digest words to `root`, one Ligerito open.
+pub fn prove_bound(
+    low: &Lowered,
+    digest_word0: usize,
+    z: &[bool],
+    domain: &[u8],
+    root: &[u8; 32],
+    key: &[u8; 32],
+    trie_value: &[u8],
+) -> BoundProof {
+    let z_packed = pcs::pack_witness(z, low.m);
+    let params = pcs_params(low.m);
+    let r1cs = &low.r1cs;
+
+    let mut ch = FsChallenger::new(domain);
+    absorb(&mut ch, domain, root, key, trie_value);
+
+    let a_packed = r1cs.apply_a_packed(&z_packed);
+    let b_packed = r1cs.apply_b_packed(&z_packed);
+    let z_lc = pack_z_lincheck_from_packed(&z_packed, r1cs.m, r1cs.k_log);
+    let core = prove_fast_core(
+        r1cs, &params, z_packed, a_packed, b_packed, z_lc, r1cs.csc_lincheck_circuit(), &mut ch,
+    );
+
+    let w0 = digest_word0;
+    let g = [core.z_packed[w0], core.z_packed[w0 + 1]];
+    let rho = ch.sample_f128();
+    let (w, _rhs) = root_weights(rho, root);
+    let (fold, r) = fold_prove(w, g, &mut ch);
+    let extra = fold_claim(w0, r, fold.g_at_point, params.m);
+
+    let ab_x = x_outer_full(&core.ab.point);
+    let c_x = x_outer_full(&core.c.point);
+    let pre_ab: Option<&[F128]> = core.s_hat_v_ab.as_deref();
+    let pre_c: Option<&[F128]> = Some(core.s_hat_v_c.as_slice());
+    let padding = PaddingSpec::dense(params.m);
+    let lig_config =
+        pcs::ligerito::prover_config_for(params.m - pcs::LOG_PACKING, params.log_batch_size, PROFILE)
+            .expect("ligerito prover config");
+    let pcs_open = pcs::open_batch_mixed_ligerito_with_precomputed_s_hat_v(
+        core.z_packed, &core.prover_data, &core.commitment,
+        &[ab_x.as_slice(), c_x.as_slice()], &[pre_ab, pre_c],
+        std::slice::from_ref(&extra), &padding, &lig_config, &mut ch,
+    );
+
+    BoundProof {
+        commitment: core.commitment,
+        zerocheck: core.zc_proof,
+        lincheck: core.lc_proof,
+        fold,
+        pcs_open,
+        digest_word0: w0,
+        m: params.m,
+    }
+}
+
+/// Verify the frame against a circuit `low` the verifier rebuilt from public data.
+pub fn verify_bound(
+    low: &Lowered,
+    proof: &BoundProof,
+    domain: &[u8],
+    root: &[u8; 32],
+    key: &[u8; 32],
+    trie_value: &[u8],
+) -> Result<(), ProofError> {
+    let r1cs = &low.r1cs;
+    let params = pcs_params(low.m);
+
+    let mut ch = FsChallenger::new(domain);
+    absorb(&mut ch, domain, root, key, trie_value);
+
+    let (ab, c) = verifier::verify_core(
+        r1cs, &proof.zerocheck, &proof.lincheck, &proof.commitment,
+        r1cs.csc_lincheck_circuit(), &mut ch,
+    )
+    .map_err(ProofError::Core)?;
+
+    let rho = ch.sample_f128();
+    let (w, rhs) = root_weights(rho, root);
+    let r = fold_verify(&proof.fold, w, rhs, &mut ch).map_err(ProofError::Fold)?;
+    let claim_pt = fold_claim_point(proof.digest_word0, r, proof.m);
+    let pd = PackedDirectClaimRef { point: &claim_pt, value: proof.fold.g_at_point };
+
+    let ab_x = x_outer_full(&ab.point);
+    let c_x = x_outer_full(&c.point);
+    let v_config =
+        pcs::ligerito::verifier_config_for(params.m - pcs::LOG_PACKING, params.log_batch_size, PROFILE)
+            .expect("ligerito verifier config");
+    pcs::verify_opening_batch_ligerito_mixed(
+        &proof.commitment, &[ab.value, c.value],
+        &[ab.point.z_skip, c.point.z_skip], &[ab_x.as_slice(), c_x.as_slice()],
+        std::slice::from_ref(&pd), &proof.pcs_open, &v_config, &mut ch,
+    )
+    .map_err(ProofError::Pcs)
 }
 
 /// Convenience: (weights, rhs) for the two storage_root halves.

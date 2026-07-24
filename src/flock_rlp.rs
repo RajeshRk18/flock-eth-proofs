@@ -232,51 +232,18 @@ impl BranchChain {
 
 // --- flock proving plumbing (mirrors flock_storage) ---
 
-#[derive(Debug)]
-pub enum RlpError {
-    Mpt(MptError),
-    Core(VerifyError),
-    Fold(String),
-    Pcs(pcs::VerifyError),
-    Shape(String),
-}
-impl From<MptError> for RlpError {
-    fn from(e: MptError) -> Self {
-        RlpError::Mpt(e)
-    }
-}
+use crate::flock_bind::{BoundProof, ProofError, prove_bound, verify_bound};
 
-const PROFILE: LigeritoProfile = LigeritoProfile::Fast;
+/// Domain separator for the in-circuit-RLP prover's transcript.
+const DOMAIN: &[u8] = b"flock-eth-proofs/rlp-inclusion";
 
-fn pcs_params(m: usize) -> PcsParams {
-    PcsParams { m, log_inv_rate: 1, log_batch_size: 6, profile: PROFILE }
-}
+/// Stable error name for callers.
+pub use crate::flock_bind::ProofError as RlpError;
 
-fn absorb_statement<Ch: Challenger>(ch: &mut Ch, root: &[u8; 32], key: &[u8; 32], trie_value: &[u8]) {
-    ch.observe_label(b"flock-eth-proofs/rlp-inclusion-v1");
-    ch.observe_bytes(root);
-    ch.observe_bytes(key);
-    ch.observe_bytes(trie_value);
-}
-
-fn x_outer_full(p: &QuirkyPoint) -> Vec<F128> {
-    let mut v = Vec::with_capacity(p.x_inner_rest.len() + p.x_outer.len());
-    v.extend_from_slice(&p.x_inner_rest);
-    v.extend_from_slice(&p.x_outer);
-    v
-}
-
-/// A self-contained in-circuit-RLP storage proof. Carries the public node
-/// structure (lengths) the verifier rebuilds the circuit from — **not** the bytes.
+/// An in-circuit-RLP storage proof: the proving frame + the public per-node
+/// structure the verifier rebuilds from — **not** the bytes.
 pub struct RlpProof {
-    pub commitment: Commitment,
-    pub zerocheck: flock_prover::zerocheck::ZerocheckProof,
-    pub lincheck: flock_prover::lincheck::LincheckProof,
-    pub fold: FoldProof,
-    pub pcs_open: BatchOpeningProofLigerito,
-    pub digest_word0: usize,
-    pub m: usize,
-    /// Public per-node structure (no byte values) the verifier rebuilds from.
+    pub bound: BoundProof,
     pub descs: Vec<NodeDesc>,
 }
 
@@ -354,53 +321,8 @@ pub fn prove_inclusion_rlp(
         chain.circuit.witness(&inputs, &low)
     };
     debug_assert!(low.r1cs.satisfies(&z));
-
-    let z_packed = pcs::pack_witness(&z, low.m);
-    let params = pcs_params(low.m);
-    let r1cs = &low.r1cs;
-
-    let mut ch = FsChallenger::new(b"flock-eth-proofs/rlp-inclusion");
-    absorb_statement(&mut ch, root, key, trie_value);
-
-    let a_packed = r1cs.apply_a_packed(&z_packed);
-    let b_packed = r1cs.apply_b_packed(&z_packed);
-    let z_lc = pack_z_lincheck_from_packed(&z_packed, r1cs.m, r1cs.k_log);
-    let core = prove_fast_core(
-        r1cs, &params, z_packed, a_packed, b_packed, z_lc,
-        r1cs.csc_lincheck_circuit(), &mut ch,
-    );
-
-    let w0 = chain.digest_word0;
-    let g = [core.z_packed[w0], core.z_packed[w0 + 1]];
-    let rho = ch.sample_f128();
-    let (w, _rhs) = root_weights(rho, root);
-    let (fold, r) = fold_prove(w, g, &mut ch);
-    let extra = fold_claim(w0, r, fold.g_at_point, params.m);
-
-    let ab_x = x_outer_full(&core.ab.point);
-    let c_x = x_outer_full(&core.c.point);
-    let pre_ab: Option<&[F128]> = core.s_hat_v_ab.as_deref();
-    let pre_c: Option<&[F128]> = Some(core.s_hat_v_c.as_slice());
-    let padding = PaddingSpec::dense(params.m);
-    let lig_config =
-        pcs::ligerito::prover_config_for(params.m - pcs::LOG_PACKING, params.log_batch_size, PROFILE)
-            .expect("ligerito prover config");
-    let pcs_open = pcs::open_batch_mixed_ligerito_with_precomputed_s_hat_v(
-        core.z_packed, &core.prover_data, &core.commitment,
-        &[ab_x.as_slice(), c_x.as_slice()], &[pre_ab, pre_c],
-        std::slice::from_ref(&extra), &padding, &lig_config, &mut ch,
-    );
-
-    Ok(RlpProof {
-        commitment: core.commitment,
-        zerocheck: core.zc_proof,
-        lincheck: core.lc_proof,
-        fold,
-        pcs_open,
-        digest_word0: w0,
-        m: params.m,
-        descs: node_descs,
-    })
+    let bound = prove_bound(&low, chain.digest_word0, &z, DOMAIN, root, key, trie_value);
+    Ok(RlpProof { bound, descs: node_descs })
 }
 
 /// Verify an in-circuit-RLP inclusion proof. The verifier rebuilds the circuit
@@ -416,39 +338,10 @@ pub fn verify_inclusion_rlp(
 
     let chain = build_chain(&proof.descs, key, &leaf);
     let low = chain.circuit.build_min_m(22);
-    if low.m != proof.m || chain.digest_word0 != proof.digest_word0 {
-        return Err(RlpError::Shape("circuit shape mismatch".into()));
+    if low.m != proof.bound.m || chain.digest_word0 != proof.bound.digest_word0 {
+        return Err(ProofError::Shape("circuit shape mismatch".into()));
     }
-    let r1cs = &low.r1cs;
-    let params = pcs_params(low.m);
-
-    let mut ch = FsChallenger::new(b"flock-eth-proofs/rlp-inclusion");
-    absorb_statement(&mut ch, root, key, trie_value);
-
-    let (ab, c) = verifier::verify_core(
-        r1cs, &proof.zerocheck, &proof.lincheck, &proof.commitment,
-        r1cs.csc_lincheck_circuit(), &mut ch,
-    )
-    .map_err(RlpError::Core)?;
-
-    let rho = ch.sample_f128();
-    let (w, rhs) = root_weights(rho, root);
-    let r = fold_verify(&proof.fold, w, rhs, &mut ch).map_err(RlpError::Fold)?;
-    let claim_pt = fold_claim_point(proof.digest_word0, r, proof.m);
-    let pd = PackedDirectClaimRef { point: &claim_pt, value: proof.fold.g_at_point };
-
-    let ab_x = x_outer_full(&ab.point);
-    let c_x = x_outer_full(&c.point);
-    let v_config = pcs::ligerito::verifier_config_for(
-        params.m - pcs::LOG_PACKING, params.log_batch_size, PROFILE,
-    )
-    .expect("ligerito verifier config");
-    pcs::verify_opening_batch_ligerito_mixed(
-        &proof.commitment, &[ab.value, c.value],
-        &[ab.point.z_skip, c.point.z_skip], &[ab_x.as_slice(), c_x.as_slice()],
-        std::slice::from_ref(&pd), &proof.pcs_open, &v_config, &mut ch,
-    )
-    .map_err(RlpError::Pcs)
+    verify_bound(&low, &proof.bound, DOMAIN, root, key, trie_value)
 }
 
 /// Prove `slot -> value` under `storage_root` with the node bytes private.
