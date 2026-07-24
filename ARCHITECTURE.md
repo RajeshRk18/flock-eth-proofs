@@ -25,32 +25,31 @@ There are **two prover paths**, both sound, trading privacy for cost:
 
 ## 2. A bit about Flock
 
-Flock is a hash-based, post-quantum SNARK that proves **batched R1CS over GF(2)**
+Flock is a hash-based, post-quantum SNARK that proves **batched R1CS over $\mathrm{GF}(2)$**
 with a zerocheck + lincheck PIOP and a multilinear polynomial commitment
-(Ligerito / BaseFold over `F₂¹²⁸`). It proves systems of the shape
+(Ligerito / BaseFold over $\mathbb{F}_{2^{128}}$). It proves systems of the shape
 
-```
-(A · z) ∘ (B · z) = C · z ,   with  C = I ,   A = I_{2^n_log} ⊗ A₀ ,  B = I ⊗ B₀
-```
+$$(A \cdot z) \circ (B \cdot z) = C \cdot z, \qquad C = I, \qquad A = I_{2^{n_{\mathrm{log}}}} \otimes A_0, \qquad B = I \otimes B_0$$
 
-`z` is a Boolean witness vector; `∘` is entrywise product (AND over GF(2)). `A, B`
-are **block-diagonal**: one base block `A₀, B₀` of width `k = 2^k_log`, replicated
-across `n_outer = 2^n_log` blocks. `m = k_log + n_log`.
+$z$ is a Boolean witness vector; $\circ$ is the entrywise product (AND over
+$\mathrm{GF}(2)$). $A, B$ are **block-diagonal**: one base block $A_0, B_0$ of
+width $k = 2^{k_{\mathrm{log}}}$, replicated across $n_{\mathrm{outer}} = 2^{n_{\mathrm{log}}}$
+blocks. $m = k_{\mathrm{log}} + n_{\mathrm{log}}$.
 
 **The four constraints this shape forces on us** (everything downstream follows):
 
-1. **`C = I` ⇒ no naked linear constraints.** Every committed wire `z_r` is
-   *defined* by its own row: `z_r = (A_r·z)(B_r·z)`.
-   - identity row (`A_r = B_r = {r}`) ⇒ `z_r = z_r·z_r` ⇒ **a free input bit**;
-   - gate row (`A_r = lin_a`, `B_r = lin_b`) ⇒ `z_r = a·b` ⇒ **an AND gate**.
-   - You **cannot** write `x == y` as a standalone constraint. Equality is only
-     achievable *by construction* (define one side as `other · 1`) or through the
+1. **$C = I$ ⇒ no naked linear constraints.** Every committed wire $z_r$ is
+   *defined* by its own row: $z_r = (A_r \cdot z)(B_r \cdot z)$.
+   - identity row ($A_r = B_r = \{r\}$) ⇒ $z_r = z_r \cdot z_r$ ⇒ **a free input bit**;
+   - gate row ($A_r = \mathrm{lin}_a$, $B_r = \mathrm{lin}_b$) ⇒ $z_r = a \cdot b$ ⇒ **an AND gate**.
+   - You **cannot** write $x = y$ as a standalone constraint. Equality is only
+     achievable *by construction* (define one side as $\text{other} \cdot 1$) or through the
      **glue layer** for public values (§3.3).
 2. **Block-diagonal ⇒ one self-contained circuit.** No constraint couples wires
    across blocks; the whole statement lives in one base block, instanced
-   `n_outer ≥ 8` times (redundant but sound).
+   $n_{\mathrm{outer}} \geq 8$ times (redundant but sound).
 3. **`const_pin`** (a wire forced to 1 in *every* block) is needed for constants
-   (Keccak's ι round constants). It forces all blocks identical.
+   (Keccak's $\iota$ round constants). It forces all blocks identical.
 4. **Keccak-f is not exposed** as reusable Flock matrices (it's welded into
    Flock's internal walker). We build Keccak ourselves as R1CS constraints.
 
@@ -97,7 +96,7 @@ let low = c.build_min_m(22);             // lower to BlockR1cs (m ≥ 22 for Lig
 
 Two decisions here are load-bearing:
 
-- **`commit(a)` = AND-with-1.** Keccak's linear layers (θ, χ's XORs) grow the `Lin`
+- **`commit(a)` = AND-with-1.** Keccak's linear layers ($\theta$, $\chi$'s XORs) grow the `Lin`
   sets every round; chained across many `keccak_f` calls they blow up matrix rows
   (we measured a keccak-f prove at **54 s**). Re-committing each wire to a single
   column at round boundaries bounds that growth → **0.13 s**. Rule of thumb:
@@ -111,9 +110,9 @@ Two decisions here are load-bearing:
 
 ### 3.2 `keccak_circuit.rs` — Keccak-256 in-circuit
 
-- **`keccak_f`**: the 24-round permutation on 1600 state bits. **χ is the only
-  nonlinear layer** — `a[x] = b[x] ⊕ b[x+2] ⊕ (b[x+1]·b[x+2])` — so exactly **one
-  AND per state bit** (38 400 ANDs/perm). θ, ρ, π, ι are `F₂`-linear and live in
+- **`keccak_f`**: the 24-round permutation on 1600 state bits. **$\chi$ is the only
+  nonlinear layer** — $a[x] = b[x] \oplus b[x{+}2] \oplus (b[x{+}1] \cdot b[x{+}2])$ — so exactly **one
+  AND per state bit** (38 400 ANDs/perm). $\theta, \rho, \pi, \iota$ are $\mathbb{F}_2$-linear and live in
   the symbolic `Lin` sets (no gates). Each round ends with a `commit` of all 1600
   wires (see above). Validated bit-for-bit against `tiny_keccak::keccakf`.
 - **`keccak256_full(c, msg_bits, n_bytes)`**: the sponge — absorb 136-byte blocks
@@ -138,14 +137,14 @@ top-level equality must go through the PCS opening. I adopted some techniques
    for everything.
 
 - **Fold the digest region to one scalar.** The 256-bit root digest occupies
-   exactly **two aligned packed words** `G0, G1` (the circuit pads the digest to a
+   exactly **two aligned packed words** $G_0, G_1$ (the circuit pads the digest to a
    256-bit boundary, `digest_word0 = width/128`). A `PackedDirectClaim` asserts
    `ẑ_packed(point) == value`; a Boolean `point` selects one word. Two words = two
    equalities.
-4. **ρ-combine + a degree-2 sumcheck.** The two equalities `G_i == root_half_i`
-   are combined with a random `ρ` into one claim `G0 + ρ(G1−G0) == rw0 + ρ·rw1`,
+4. **$\rho$-combine + a degree-2 sumcheck.** The two equalities $G_i = \text{root\_half}_i$
+   are combined with a random $\rho$ into one claim $G_0 + \rho(G_1 - G_0) = rw_0 + \rho \cdot rw_1$,
    discharged by a 1-round sumcheck whose single output binds to the witness via
-   **one** `PackedDirectClaim`. (Schwartz–Zippel over `F₂¹²⁸` — the same idea as an
+   **one** `PackedDirectClaim`. (Schwartz–Zippel over $\mathbb{F}_{2^{128}}$ — the same idea as an
    RLC; see §5.) So the *pair* of word-openings collapses to a single opening.
 
 
@@ -198,7 +197,7 @@ The gadgets:
   hash (`0xa0`), inlined string/list children (`0x8x`/`0xcx`), and single bytes.
   Item `i` is the bytes with `count == i+1`.
 - **`on_path_child` / `wire_child_message`** — a per-position mask selects item
-  `#nibble`; the child digest is placed there, each byte aligned by `31 − rem`
+  `#nibble`; the child digest is placed there, each byte aligned by $31 - \text{rem}$
   (the child-hash byte index) through a 32-way MUX tree. **No data-dependent
   offset.** `wire_inlined_leaf_message` is the analog for an inlined leaf (pin the
   public leaf bytes, aligned by `(L−1) − rem`).
@@ -284,7 +283,7 @@ extension / inlined-leaf paths and the soundness negatives.
 | Decision | Why (given Flock's constraints) |
 |---|---|
 | **Custom `BlockR1cs`, drive the generic prover** — not Flock's built-in hash walker | Keccak-f isn't exposed as reusable Flock matrices, and we need the MPT *linking* glue, which the walker doesn't do. |
-| **only-ANDs encoding; XOR carried symbolically** | `C = I` forbids naked linear rows. χ is the sole nonlinear Keccak layer (1 AND/bit); θ/ρ/π/ι are linear → free `Lin` sets. |
+| **only-ANDs encoding; XOR carried symbolically** | `C = I` forbids naked linear rows. $\chi$ is the sole nonlinear Keccak layer (1 AND/bit); $\theta/\rho/\pi/\iota$ are linear → free `Lin` sets. |
 | **`commit` (AND-with-1) at round boundaries** | Symbolic XOR sets grow every round and compound across chained Keccaks → matrix blow-up (54 s). Linearizing bounds it (0.13 s). |
 | **Single monotonic column counter** | Chained sub-circuits interleave input/gate allocation; two separate numbering schemes collided columns. |
 | **Link child→parent by construction** (wire the digest into the slot) | `C = I` forbids `slot == keccak(child)` as an assertion; defining the slot bytes *as* the child digest enforces it for free. |
