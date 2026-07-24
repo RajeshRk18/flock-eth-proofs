@@ -802,6 +802,7 @@ dependencies = [
 [[package]]
 name = "flock-core"
 version = "0.1.0"
+source = "git+https://github.com/succinctlabs/flock?rev=73f72028161eaf5cae42c9a054fbfc3f1464fc12#73f72028161eaf5cae42c9a054fbfc3f1464fc12"
 dependencies = [
  "bincode",
  "blake3",
@@ -827,6 +828,7 @@ dependencies = [
 [[package]]
 name = "flock-prover"
 version = "0.1.0"
+source = "git+https://github.com/succinctlabs/flock?rev=73f72028161eaf5cae42c9a054fbfc3f1464fc12#73f72028161eaf5cae42c9a054fbfc3f1464fc12"
 dependencies = [
  "bincode",
  "blake3",
