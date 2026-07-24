@@ -193,6 +193,16 @@ pub fn keccak256_full(c: &mut Circuit, msg_bits: &[Lin], n_bytes: usize) -> Vec<
     state[0..256].to_vec()
 }
 
+/// Reorder a 256-bit Keccak digest from lane order (`(b/8)*64 + 8*(b%8) + bit`)
+/// into byte-major order (`8*byte + bit`). Take digest wires through this so
+/// callers never need to know the lane layout.
+pub fn byte_major(raw: &[Lin]) -> Vec<Lin> {
+    (0..32)
+        .flat_map(|b| (0..8).map(move |j| (b, j)))
+        .map(|(b, j)| raw[(b / 8) * 64 + 8 * (b % 8) + j].clone())
+        .collect()
+}
+
 /// `1` iff the unsigned value of `bits` (LSB-first) is `>= t` — a borrow-subtract
 /// comparator (no final borrow ⇒ `>=`). `t` must fit in `bits.len()` bits.
 pub(crate) fn ge_const(c: &mut Circuit, bits: &[Lin], t: usize) -> Lin {

@@ -27,7 +27,7 @@
 use crate::circuit::{Circuit, Lin};
 use crate::error::{MptError, Result};
 use crate::keccak256;
-use crate::keccak_circuit::keccak256_full;
+use crate::keccak_circuit::{byte_major, keccak256_full};
 use crate::nibbles::{bytes_to_nibbles, decode_compact, encode_compact};
 use crate::rlp::{self, Rlp};
 
@@ -87,15 +87,6 @@ fn find_subslice(hay: &[u8], needle: &[u8]) -> Option<usize> {
 /// cleanly-linked proof paths in tests.
 pub fn hash_regions_contains(node: &[u8], hash: &[u8; 32]) -> bool {
     find_subslice(node, hash).is_some()
-}
-
-/// Reorder keccak output wires (lane index `(b/8)*64 + 8*(b%8) + bit`) into
-/// byte-major order (index `8*byte + bit`).
-fn byte_major(raw: &[Lin]) -> Vec<Lin> {
-    (0..32)
-        .flat_map(|b| (0..8).map(move |j| (b, j)))
-        .map(|(b, j)| raw[(b / 8) * 64 + 8 * (b % 8) + j].clone())
-        .collect()
 }
 
 /// Walk the hashed nodes `[root, …, parent-of-leaf]` following `key`'s nibbles,

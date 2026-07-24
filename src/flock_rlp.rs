@@ -27,7 +27,7 @@ use crate::circuit::{Circuit, Lin};
 use crate::error::{MptError, Result};
 use crate::flock_bind::{FoldProof, fold_claim, fold_claim_point, fold_prove, fold_verify, root_weights};
 use crate::keccak256;
-use crate::keccak_circuit::{keccak256_full, keccak256_var};
+use crate::keccak_circuit::{byte_major, keccak256_full, keccak256_var};
 use crate::nibbles::bytes_to_nibbles;
 use crate::rlp;
 use crate::rlp_circuit::{
@@ -41,15 +41,6 @@ use crate::rlp_circuit::{
 pub const MAXNODE: usize = 544;
 const MAXBLOCKS: usize = MAXNODE / 136;
 use crate::storage_circuit::native_leaf;
-
-/// Byte-major reorder of keccak output wires (lane `(b/8)*64+8*(b%8)+bit` →
-/// index `8*byte+bit`).
-fn byte_major(raw: &[Lin]) -> Vec<Lin> {
-    (0..32)
-        .flat_map(|b| (0..8).map(move |j| (b, j)))
-        .map(|(b, j)| raw[(b / 8) * 64 + 8 * (b % 8) + j].clone())
-        .collect()
-}
 
 /// Public structural descriptor of a hashed node (carries no byte values). The
 /// verifier rebuilds the exact circuit from these + the public key.
