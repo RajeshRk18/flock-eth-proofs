@@ -1,19 +1,18 @@
 # flock-eth-proofs
 
-Prove **Ethereum storage & account proofs** with [Flock](../flock) — a
-post-quantum, hash-based SNARK that is fastest when a computation is *dominated by
-batched calls to one standard hash*.
+Prove Ethereum storage and account proofs with [Flock](https://github.com/succinctlabs/flock),
+a post-quantum, hash-based SNARK that is fastest when a computation is dominated
+by batched calls to one standard hash.
 
 Verifying an `eth_getProof` response is exactly that: a Merkle–Patricia-Trie (MPT)
 path where every parent→child edge is `keccak256(rlp(node)) == hash-stored-in-parent`.
-The Keccak hashing **and**
-the trie linking, routing, and value binding are enforced in-circuit and bound to the
-public `storage_root`. 
+Both the Keccak hashing and the trie linking, routing, and value binding are
+enforced in-circuit and bound to the public `storage_root`.
 
 ## What it proves
 
-From a public statement, one Flock proof attests an MPT inclusion with **nothing
-soundness-critical done natively**:
+From a public statement, one Flock proof attests an MPT inclusion with nothing
+soundness-critical done natively:
 
 - **storage:** `(storage_root, slot, value)` ⇒ the storage trie maps
   `keccak256(slot)` to `rlp(value)`;
@@ -25,9 +24,9 @@ soundness-critical done natively**:
 | | `flock_storage` (native-RLP) | `flock_rlp` (in-circuit-RLP) |
 |---|---|---|
 | Keccak + node linking | in-circuit | in-circuit |
-| RLP parse / nibble routing | native walk over public, hash-authenticated nodes | proven **in-circuit** (columnar scan + masked wiring) |
-| Node bytes | public | **private witness** |
-| Node byte-lengths | public | **hidden** (fixed buffer + variable-length Keccak) |
+| RLP parse / nibble routing | native walk over public, hash-authenticated nodes | proven in-circuit (columnar scan + masked wiring) |
+| Node bytes | public | private witness |
+| Node byte-lengths | public | hidden (fixed buffer + variable-length Keccak) |
 | Cost | cheapest | ~2× |
 | Use | public Ethereum proofs | privacy-preserving coprocessor |
 
@@ -57,33 +56,31 @@ For private node bytes with hidden sizes, use
 
 ## Validated on real data
 
-The end-to-end tests (`tests/flock_inclusion.rs`) prove the **real mainnet WETH**
+The end-to-end tests (`tests/flock_inclusion.rs`) prove the real mainnet WETH
 storage slot (6 branch nodes) and account (8 nodes) through both paths, plus
-synthetic **extension-node** and **inlined-leaf** paths and the soundness
-negatives. 
+synthetic extension-node and inlined-leaf paths and the soundness negatives.
 
-## How it works 
+## How it works
 
 Everything is bits and `AND`/`XOR`, and Flock's shape (`C = I`) means you can't
-*assert* `x == y` — you must *build* one side to be the other. So:
+*assert* `x == y`; you must *build* one side to be the other. So:
 
-- each node is hashed in-circuit, and a child's hash wires are **plugged directly
-  into the parent's on-path slot** — the link holds by construction;
+- each node is hashed in-circuit, and a child's hash wires are plugged directly
+  into the parent's on-path slot, so the link holds by construction;
 - the leaf is rebuilt from the public `(slot, value)` and plugged into its parent;
-- only the **root** hash needs a real equality to `storage_root`, done via Flock's
+- only the root hash needs a real equality to `storage_root`, done via Flock's
   opening (with a "fold" that collapses the 256-bit check to one operation);
 - routing (which slot at each node) follows the nibbles of the public key.
 
-The private path adds an in-circuit **columnar RLP scanner** (
-Keccak is inline, so bytes sit at fixed positions and the on-path item is picked
-by a per-position mask), plus **variable-length Keccak** so node sizes stay hidden.
+The private path adds an in-circuit columnar RLP scanner (Keccak is inline, so
+bytes sit at fixed positions and the on-path item is picked by a per-position
+mask), plus variable-length Keccak so node sizes stay hidden.
 
-**Read `ARCHITECTURE.md`** for the full walkthrough and the design
-rationale.
+See `ARCHITECTURE.md` for the full walkthrough and the design rationale.
 
 ## Limitations
 
-- **Inclusion only** — proving a slot is absent (exclusion) is handled by the
+- **Inclusion only.** Proving a slot is absent (exclusion) is handled by the
   native `mpt::verify_proof`, not yet by the circuits.
 - **`flock_rlp` still leaks depth + node kinds** (byte *lengths* are hidden);
   hiding depth needs fixed-max path padding.
