@@ -1,6 +1,6 @@
 //! A small boolean-circuit builder that lowers to flock's `BlockR1cs`.
 //!
-//! Encoding (the "only-ANDs" form forced by `C = I`, see DESIGN.md):
+//! Encoding (the "only-ANDs" form forced by `C = I`, see ARCHITECTURE.md):
 //!   * column 0 is a **constant-1** wire (pinned via `const_pin`), so circuits
 //!     can use constants (Keccak's ι round constants need this);
 //!   * a **committed wire** is a free input (identity row `z=z·z`) or an AND-gate
